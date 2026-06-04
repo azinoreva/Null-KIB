@@ -4,13 +4,14 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from fastapi import HTTPException, Request, Security, status, Depends
+from fastapi import HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from jwcrypto import jwk, jwe
 from jwcrypto.common import base64url_encode
 
 from .config import settings
+from . import _redis
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -25,11 +26,11 @@ def _get_jws_secret() -> str:
 	return settings.jwe_secret
 
 
-def create_access_token(subject: str, expires_minutes: int | None = None) -> str:
+def create_access_token(user_id: str, expires_minutes: int ) -> str:
 	exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
 	secret = _get_jws_secret()
 	payload: dict[str, Any] = {
-		"sub": subject,
+		"sub": user_id,
 		"iat": int(time.time()),
 		"exp": int(time.time()) + (exp_minutes * 60),
 	}
@@ -80,23 +81,31 @@ async def require_jwe_auth(request: Request,
 	return payload
 
 
-def _derive_encryption_key(password: str, salt: str) -> jwk.JWK:
-	"""Derive JWE key from password and salt."""
+def _derive_encryption_key(password: str, salt: str, salt_version: str = "v1") -> jwk.JWK:
+	"""
+	Derive JWE key from password and salt.
+	
+	Args:
+		password: The password to derive the key from
+		salt: The salt value
+		salt_version: The version of salt algorithm to use (default: "v1")
+	"""
 	# Validate password length
 	if len(password) > 15:
 		raise ValueError("Password must be max 15 characters")
 	
-	# Combine password and salt, then hash
-	combined = f"{password}:{salt}".encode("utf-8")
+	# Combine password, salt, and version, then hash
+	combined = f"{password}:{salt}:{salt_version}".encode("utf-8")
 	key_bytes = hashlib.sha256(combined).digest()
 	return jwk.JWK(kty="oct", k=base64url_encode(key_bytes))
 
 
-async def create_encrypted_token(password: str) -> dict[str, Any]:
+async def create_encrypted_token(user_id: str, password: str) -> dict[str, Any]:
 	"""
 	Create a user_id and encrypt it in a JWE token.
 	
 	Args:
+		user_id: The ID of the user to encrypt
 		password: Max 15 character password for encryption key
 		
 	Returns:
@@ -105,16 +114,13 @@ async def create_encrypted_token(password: str) -> dict[str, Any]:
 	if len(password) > 15:
 		raise ValueError("Password must be max 15 characters")
 	
-	# Generate user_id
-	user_id = str(uuid4())
-	
 	# Create versioned salt
 	salt_version = "v1"
 	salt = hashlib.sha256(str(uuid4()).encode()).hexdigest()[:16]
 	salt_with_version = f"{salt_version}:{salt}"
 	
 	# Derive encryption key from password and salt
-	key = _derive_encryption_key(password, salt_with_version)
+	key = _derive_encryption_key(password, salt, salt_version)
 	
 	# Create payload with 90-day expiration
 	issued_at = int(time.time())
@@ -137,17 +143,18 @@ async def create_encrypted_token(password: str) -> dict[str, Any]:
 	return {
 		"token": formatted_token,
 		"user_id": user_id,
-		"salt": salt_with_version,
+		"salt_version": salt_version,
 	}
 
 
-async def decrypt_token(token: str, password: str) -> dict[str, Any] | bool:
+async def decrypt_token(token: str, password: str, salt_version: str = "v1") -> dict[str, Any] | bool:
 	"""
 	Decrypt a JWE token using password and extracted salt.
 	
 	Args:
 		token: Encrypted token in format v1:salt:jwe_token
 		password: Password used during encryption
+		salt_version: The version of salt algorithm to use (default: "v1")
 		
 	Returns:
 		Payload dict on success, False on decryption failure
@@ -162,10 +169,9 @@ async def decrypt_token(token: str, password: str) -> dict[str, Any] | bool:
 			return False
 		
 		salt_version, salt, jwe_token = parts
-		salt_with_version = f"{salt_version}:{salt}"
 		
-		# Derive the same encryption key using password and salt
-		key = _derive_encryption_key(password, salt_with_version)
+		# Derive the same encryption key using password and salt with version
+		key = _derive_encryption_key(password, salt, salt_version)
 		
 		# Deserialize and decrypt
 		jwe_obj = jwe.JWE()
@@ -178,8 +184,80 @@ async def decrypt_token(token: str, password: str) -> dict[str, Any] | bool:
 		if not isinstance(exp, int) or exp < int(time.time()):
 			return False
 		
-		return payload
+		return payload.get("user_id")
 		
 	except Exception:
 		return False
+
+
+async def _invitation_signed_token(user_id: str) -> str:
+	"""
+	Create a signed JWS invitation token for a user.
+	
+	Args:
+		user_id: UUID of the user to create invitation for
+		
+	Returns:
+		Signed JWT token
+		
+	Raises:
+		HTTPException: If invitation key is not configured
+	"""
+	if not settings.invitation_jws_key:
+		raise HTTPException(
+			status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+			detail="Invitation JWS key is not configured",
+		)
+	
+	# Create payload with 20-minute expiration
+	issued_at = int(time.time())
+	payload: dict[str, Any] = {
+		"user_id": user_id,
+		"iat": issued_at,
+		"exp": issued_at + (20 * 60),  # 20 minutes
+	}
+	
+	# Create signed JWS token
+	token = jwt.encode(payload, settings.invitation_jws_key, algorithm="HS256")
+	
+	# Save user_id to Redis for 30 minutes (expires after token expiry)
+	await _redis.set(f"invitation:{user_id}", user_id, ex=30*60)
+	
+	return token
+
+
+async def verify_invitation_token(token: str) -> str | None:
+	"""
+	Verify an invitation token and return the user_id if valid.
+	
+	Args:
+		token: The invitation JWS token to verify
+		
+	Returns:
+		User ID if token is valid, None otherwise
+	"""
+	if not settings.invitation_jws_key:
+		return None
+	
+	try:
+		# Decode and verify the token
+		payload = jwt.decode(token, settings.invitation_jws_key, algorithms=["HS256"])
+	except jwt.ExpiredSignatureError:
+		return None
+	except jwt.InvalidTokenError:
+		return None
+	
+	user_id = payload.get("user_id")
+	if not user_id:
+		return None
+	
+	# Verify user_id exists in Redis
+	redis_user_id = await _redis.get(f"invitation:{user_id}")
+	if redis_user_id != user_id:
+		return None
+	
+	# Remove from Redis after confirmation
+	await _redis.delete(f"invitation:{user_id}")
+	
+	return user_id
 

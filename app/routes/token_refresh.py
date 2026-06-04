@@ -1,4 +1,3 @@
-from pydantic import root_validator
 
 from fastapi import APIRouter, HTTPException, status, Depends
 from typing import Optional

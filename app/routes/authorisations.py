@@ -1,0 +1,85 @@
+from fastapi import APIRouter, HTTPException, status, Header, Depends
+from app.models.user import UserCreate, UserSignUp
+from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token
+from uuid import uuid4
+
+router = APIRouter()
+
+class InviteUserReturn:
+    invitation_token: str
+    inviter_user_id: str
+    expiration: int
+# This app uses invitation only registration, so there is no public endpoint for creating users. Instead, users are invited by other users.
+@router.post("/invite-user", response_model=InviteUserReturn)
+async def create_user(
+    user: require_jwe_auth
+    ):
+    # User must be authenticated to invite another user, so we can get their user ID from the token
+    inviter_user_id = user.get("sub")
+    
+    # create new user_id
+    user_id = str(uuid4())
+    # Create invitation token with new user_id
+    token = await _invitation_signed_token(user_id=user_id)
+
+    return InviteUserReturn(
+        invitation_token=token,
+        inviter_user_id=inviter_user_id,
+        expiration=20*60  # 20 minutes in seconds
+    )
+
+
+class ReturnUserCreate:
+    user_id: str
+    security_token: str
+    salt_version: str
+
+@router.post("/create-user", response_model=ReturnUserCreate) 
+async def create_user(
+    user_id: verify_invitation_token,
+    password: UserCreate,
+    ):
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired invitation token")
+    if len(user_id) > 36 or len(user_id) < 32:  # UUIDs are 36 characters long or 32 without dashes
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid user ID in token")
+    
+    # create an encrypted token for this user one time. 
+    return_doc = await create_encrypted_token(user_id=user_id, password=password.password)
+
+    return ReturnUserCreate(
+        user_id=return_doc.get("user_id"),
+        security_token=return_doc.get("token"),
+        salt_version=return_doc.get("salt_version")
+    )
+
+async def create_new_token_for_user(user_id: str, password: str) -> dict[str, str]:
+    return await create_encrypted_token(user_id=user_id, password=password)
+
+class SignInReturn:
+    access_token: str
+    expires: int
+@router.post("/sign-in", response_model=SignInReturn)
+async def sign_in(
+    user: decrypt_token,
+    _change: UserSignUp
+    ):
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    
+    # if _change.expired == True and not _change.password:
+    #     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password required to change expired token")
+    # Handle this area later on. If someone tries to change password when their token has not really expired inform everyone on their contact list that they have changed. 
+    # No database used just create access token for this user
+    user_id = user.get("user_id")
+    access_token = create_access_token(user_id=user_id, expires_minutes=24*60)  # Access token valid for 24 hours
+
+    return SignInReturn(
+        access_token=access_token,
+        expires=24*60*60  # 24 hours in seconds
+    )
+
+
+
+
+    

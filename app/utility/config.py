@@ -12,6 +12,7 @@ class Settings:
 	password_salt: str = os.getenv("PASSWORD_SALT", "")
 	paystack_secret_key: str = os.getenv("PAYSTACK_SECRET_KEY", "")
 	redis_url: str = os.getenv("REDIS_URL")
+	invitation_jws_key: str = os.getenv("INVITATION_JWS_KEY", "")
 	
 
 settings = Settings()
