@@ -1,8 +1,8 @@
 import json
 import time
 from fastapi import APIRouter, HTTPException, status, Depends
-from pydantic import BaseModel
-from app.utility.auth import decrypt_token, create_encrypted_token
+from pydantic import BaseModel, Field
+from app.utility.auth import decrypt_token, create_encrypted_token, require_jwe_auth
 from app.utility._redis import get_redis_client
 from redis.asyncio import Redis
 
@@ -13,8 +13,8 @@ router = APIRouter(prefix="/account", tags=["account"])
 # -------------------------------------------------------------------------
 class PasswordChangeRequest(BaseModel):
     encrypted_token: str
-    current_password: str
-    new_password: str
+    current_password: str = Field(min_length=8, max_length=15)
+    new_password: str = Field(min_length=8, max_length=15)  
 
 class PasswordChangeResponse(BaseModel):
     status: str
@@ -64,6 +64,7 @@ async def get_server_message(user_id: str, redis: Redis):
 @router.post("/change-password")
 async def change_password(
     request: PasswordChangeRequest,
+    user = require_jwe_auth,
     redis: Redis = Depends(get_redis_client)
 ):
     """
@@ -85,10 +86,10 @@ async def change_password(
             detail="Password must be max 15 characters"
         )
     
-    if len(request.new_password) < 6:
+    if len(request.new_password) < 8:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must be at least 6 characters"
+            detail="Password must be at least 8 characters"
         )
     
     if request.current_password == request.new_password:
@@ -116,7 +117,7 @@ async def change_password(
         )
     
     # Step 3: Create server alert message for 30 days
-    alert_message = f"This user changed their password on {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())}"
+    alert_message = f"This user changed their password on {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())}, please confirm that they are the same person if you have ongoing conversations. This alert will be visible to other users for 30 days."
     await create_server_message(user_id, alert_message, redis)
     
     return PasswordChangeResponse(

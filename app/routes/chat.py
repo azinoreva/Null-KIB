@@ -4,12 +4,14 @@ import asyncio
 import time
 from uuid import uuid4
 from app.utility.auth import require_jwe_auth
-from fastapi import Depends, FastAPI, WebSocket, WebSocketDisconnect, HTTPException, status
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, HTTPException, status
 from pydantic import BaseModel
 from app.utility._redis import get_redis_client
 from redis.asyncio import Redis
 
-app = FastAPI()
+router = APIRouter(prefix="", tags=["messages"])
+
+
 class ActiveTunnelManager:
     """Manages active live memory links (WebSockets) for real-time packet tunneling."""
     def __init__(self):
@@ -56,7 +58,7 @@ class HeartbeatPayload(BaseModel):
 # -------------------------------------------------------------------------
 # ROUTE A: THE REAL-TIME TUNNEL (WEBSOCKETS)
 # -------------------------------------------------------------------------
-@app.websocket("/tunnel/{user_id}")
+@router.websocket("/tunnel/{user_id}")
 async def websocket_tunnel_endpoint(
     websocket: WebSocket, 
     user_id = require_jwe_auth, 
@@ -109,7 +111,7 @@ async def websocket_tunnel_endpoint(
 # -------------------------------------------------------------------------
 # ROUTE B: THE EPHEMERAL DROP BOX (REST API BUFFER)
 # -------------------------------------------------------------------------
-@app.post("/messages/buffer", status_code=status.HTTP_201_CREATED)
+@router.post("/messages/buffer", status_code=status.HTTP_201_CREATED)
 async def buffer_offline_message(
     msg: BufferPayload,
     user = require_jwe_auth,
@@ -167,7 +169,7 @@ async def buffer_offline_message(
 # -------------------------------------------------------------------------
 # UTILITY ROUTE: COMPACT PRESENCE / INTENT HEARTBEAT
 # -------------------------------------------------------------------------
-@app.post("/presence/heartbeat")
+@router.post("/presence/heartbeat")
 async def update_presence(
     user = require_jwe_auth,
     redis: Redis = Depends(get_redis_client)
@@ -204,7 +206,7 @@ class InboxResponse(BaseModel):
     messages: list[BufferedMessage]
     count: int
 
-@app.get("/messages/inbox")
+@router.get("/messages/inbox")
 async def get_buffered_messages(
     user = require_jwe_auth,
     redis: Redis = Depends(get_redis_client)
@@ -246,7 +248,7 @@ async def get_buffered_messages(
     
     return InboxResponse(messages=messages, count=len(messages))
 
-@app.post("/presence/check")
+@router.post("/presence/check")
 async def check_presence_batch(request: PresenceCheckRequest, redis: Redis = Depends(get_redis_client)):
     """Used by sending devices to instantly determine if Route A or Route B must be used."""
     results = []
@@ -271,7 +273,7 @@ class QueueCheckResponse(BaseModel):
     total_count: int
     can_add: bool
 
-@app.get("/messages/queue/{recipient_id}")
+@router.get("/messages/queue/{recipient_id}")
 async def check_message_queue(
     recipient_id: str,
     redis: Redis = Depends(get_redis_client)
@@ -315,7 +317,7 @@ class EditMessagePayload(BaseModel):
     encrypted_payload: dict
     payload_hash: str
 
-@app.put("/messages/{message_id}")
+@router.put("/messages/{message_id}")
 async def edit_buffered_message(
     message_id: str,
     payload: EditMessagePayload,
@@ -357,7 +359,7 @@ async def edit_buffered_message(
         "timestamp": meta.get("timestamp")
     }
 
-@app.delete("/messages/{message_id}")
+@router.delete("/messages/{message_id}")
 async def delete_buffered_message(
     message_id: str,
     user = require_jwe_auth,
