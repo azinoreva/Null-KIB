@@ -167,7 +167,7 @@ def create_app() -> FastAPI:
 		allow_headers=["*"],
 	)
 
-	app.add_middleware(BodySizeLimiter, max_size=200_000, timeout=5)
+	app.add_middleware(BodySizeLimiter, max_size=20_000, timeout=5)
 
 	app.add_middleware(EnforceJSONMiddleware)
 
