@@ -58,7 +58,7 @@ async def create_user(
 async def create_new_token_for_user(user_id: str, password: str) -> dict[str, str]:
     return await create_encrypted_token(user_id=user_id, password=password)
 
-class SignInReturn:
+class SignInReturn(BaseModel):
     access_token: str
     expires: int
 @router.post("/sign-in", response_model=SignInReturn)
