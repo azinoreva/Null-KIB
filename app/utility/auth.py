@@ -1,15 +1,10 @@
-import hashlib
-import json
-import time
+import hashlib, json, time, jwt
 from typing import Any
 from uuid import uuid4
-
 from fastapi import HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-import jwt
 from jwcrypto import jwk, jwe
 from jwcrypto.common import base64url_encode
-
 from .config import settings
 from . import _redis
 
