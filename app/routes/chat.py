@@ -61,7 +61,7 @@ class HeartbeatPayload(BaseModel):
 @router.websocket("/tunnel/{user_id}")
 async def websocket_tunnel_endpoint(
     websocket: WebSocket, 
-    user_id = require_jwe_auth, 
+    user_id: dict = Depends(require_jwe_auth), 
     redis = Depends(get_redis_client)
     ):
 
@@ -114,7 +114,7 @@ async def websocket_tunnel_endpoint(
 @router.post("/messages/buffer", status_code=status.HTTP_201_CREATED)
 async def buffer_offline_message(
     msg: BufferPayload,
-    user = require_jwe_auth,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
     """
@@ -171,7 +171,7 @@ async def buffer_offline_message(
 # -------------------------------------------------------------------------
 @router.post("/presence/heartbeat")
 async def update_presence(
-    user = require_jwe_auth,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
     ):
     """
@@ -208,7 +208,7 @@ class InboxResponse(BaseModel):
 
 @router.get("/messages/inbox")
 async def get_buffered_messages(
-    user = require_jwe_auth,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
     """
@@ -249,7 +249,10 @@ async def get_buffered_messages(
     return InboxResponse(messages=messages, count=len(messages))
 
 @router.post("/presence/check")
-async def check_presence_batch(request: PresenceCheckRequest, redis: Redis = Depends(get_redis_client)):
+async def check_presence_batch(
+    request: PresenceCheckRequest,
+    user: dict = Depends(require_jwe_auth), 
+    redis: Redis = Depends(get_redis_client)):
     """Used by sending devices to instantly determine if Route A or Route B must be used."""
     results = []
     for target_id in request.target_ids:
@@ -275,13 +278,14 @@ class QueueCheckResponse(BaseModel):
 
 @router.get("/messages/queue/{recipient_id}")
 async def check_message_queue(
-    recipient_id: str,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
     """
     Check all messages currently buffered for a recipient.
     Useful for clients to see queue status before attempting to add new messages.
     """
+    recipient_id = user.get("sub")
     # Retrieve all message IDs in the queue
     message_ids = await redis.smembers(f"queue:{recipient_id}")
     messages = []
@@ -321,7 +325,7 @@ class EditMessagePayload(BaseModel):
 async def edit_buffered_message(
     message_id: str,
     payload: EditMessagePayload,
-    user = require_jwe_auth,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
     """
@@ -362,7 +366,7 @@ async def edit_buffered_message(
 @router.delete("/messages/{message_id}")
 async def delete_buffered_message(
     message_id: str,
-    user = require_jwe_auth,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
     """

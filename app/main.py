@@ -12,8 +12,7 @@ from app.utility.limiter import Limiter
 from app.utility._redis import get_redis_client, close_redis, init_redis
 from app.rules import rules
 from app.utility.config import settings
-
-api_router= APIRouter()
+from app.routers import api_router
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(self, app, limiter, rules_map):

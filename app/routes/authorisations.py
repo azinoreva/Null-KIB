@@ -2,17 +2,18 @@ from fastapi import APIRouter, HTTPException, status, Header, Depends
 from app.models.user import UserCreate, UserSignUp
 from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token
 from uuid import uuid4
+from pydantic import BaseModel
 
 router = APIRouter()
 
-class InviteUserReturn:
+class InviteUserReturn(BaseModel):
     invitation_token: str
     inviter_user_id: str
     expiration: int
 # This app uses invitation only registration, so there is no public endpoint for creating users. Instead, users are invited by other users.
 @router.post("/invite-user", response_model=InviteUserReturn)
-async def create_user(
-    user: require_jwe_auth
+async def invite_user(
+    user: dict = Depends(require_jwe_auth),
     ):
     # User must be authenticated to invite another user, so we can get their user ID from the token
     inviter_user_id = user.get("sub")
@@ -29,15 +30,16 @@ async def create_user(
     )
 
 
-class ReturnUserCreate:
+class ReturnUserCreate(BaseModel):
     user_id: str
     security_token: str
     salt_version: str
 
 @router.post("/create-user", response_model=ReturnUserCreate) 
 async def create_user(
-    user_id: verify_invitation_token,
     password: UserCreate,
+    user_id: str = Depends(verify_invitation_token)
+    
     ):
     if not user_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired invitation token")
@@ -61,8 +63,9 @@ class SignInReturn:
     expires: int
 @router.post("/sign-in", response_model=SignInReturn)
 async def sign_in(
-    user: decrypt_token,
-    _change: UserSignUp
+    _change: UserSignUp,
+    user: str = Depends(decrypt_token),
+    
     ):
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")

@@ -3,13 +3,14 @@
 Script to generate the root user's encrypted token.
 This should only be run once during initial setup.
 
-Output: user_id and encrypted_token that can be used to authenticate as root.
+Output: user_id (UUID) and encrypted_token that can be used to authenticate as root.
 """
 
 import sys
 import asyncio
 import os
 from pathlib import Path
+from uuid import uuid4
 
 # Add the parent directory to path so we can import app modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -19,13 +20,9 @@ from app.utility.auth import create_encrypted_token
 
 
 async def create_root_user():
-    """Generate root user encrypted token."""
+    """Generate root user encrypted token with UUID."""
     
     # Validate required settings
-    if not settings.root_user_id:
-        print("ERROR: ROOT_USER_ID not set in .env")
-        return False
-    
     if not settings.root_password:
         print("ERROR: ROOT_PASSWORD not set in .env")
         return False
@@ -39,12 +36,15 @@ async def create_root_user():
         return False
     
     try:
+        # Generate UUID for root user (36 characters)
+        root_user_id = str(uuid4())
+        
         print("Generating root user encrypted token...")
-        print(f"User ID: {settings.root_user_id}")
+        print(f"User ID: {root_user_id}")
         
         # Create encrypted token
         token_data = await create_encrypted_token(
-            settings.root_user_id,
+            root_user_id,
             settings.root_password
         )
         

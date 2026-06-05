@@ -64,7 +64,7 @@ async def get_server_message(user_id: str, redis: Redis):
 @router.post("/change-password")
 async def change_password(
     request: PasswordChangeRequest,
-    user = require_jwe_auth,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
     """
@@ -100,6 +100,11 @@ async def change_password(
     
     # Step 1: Decrypt the current token to get user_id
     user_id = await decrypt_token(request.encrypted_token, request.current_password)
+    if user_id != user.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect"
+        )
     
     if not user_id or user_id is False:
         raise HTTPException(
@@ -129,6 +134,7 @@ async def change_password(
 @router.get("/password-change-alert/{user_id}")
 async def get_password_change_alert(
     user_id: str,
+    user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
     """
