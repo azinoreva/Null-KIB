@@ -117,7 +117,7 @@ async def create_encrypted_token(user_id: str, password: str) -> dict[str, Any]:
 	# Derive encryption key from password and salt
 	key = _derive_encryption_key(password, salt, salt_version)
 	
-	# Create payload with 90-day expiration
+	# Create payload with 90-day expiration - REMOVE password from here!
 	issued_at = int(time.time())
 	payload: dict[str, Any] = {
 		"user_id": user_id,
@@ -142,7 +142,7 @@ async def create_encrypted_token(user_id: str, password: str) -> dict[str, Any]:
 	}
 
 
-async def decrypt_token(token: str, password: str, salt_version: str = "v1") -> dict[str, Any] | bool:
+async def decrypt_token(token: str, password: str, salt_version: str = "v1") -> str:
 	"""
 	Decrypt a JWE token using password and extracted salt.
 	
@@ -156,12 +156,12 @@ async def decrypt_token(token: str, password: str, salt_version: str = "v1") -> 
 	"""
 	try:
 		if len(password) > 15:
-			return False
+			raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be max 15 characters")
 		
 		# Parse token format: version:salt:jwe_token
 		parts = token.split(":", 2)
 		if len(parts) != 3:
-			return False
+			raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token format")
 		
 		salt_version, salt, jwe_token = parts
 		
@@ -177,12 +177,12 @@ async def decrypt_token(token: str, password: str, salt_version: str = "v1") -> 
 		# Verify expiration
 		exp = payload.get("exp")
 		if not isinstance(exp, int) or exp < int(time.time()):
-			return False
+			raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired")
 		
 		return payload.get("user_id")
 		
 	except Exception:
-		return False
+		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
 
 
 async def _invitation_signed_token(user_id: str) -> str:
@@ -255,4 +255,45 @@ async def verify_invitation_token(token: str) -> str | None:
 	await _redis.delete(f"invitation:{user_id}")
 	
 	return user_id
+
+def create_refresh_token(user_id, expires_minutes=None)-> str:
+	exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
+	secret = _get_jws_secret()
+	payload: dict[str, Any] = {
+		"sub": user_id,
+		"iat": int(time.time()),
+		"exp": int(time.time()) + (exp_minutes * 60),
+		"type": "refresh_token"
+	}
+	token = jwt.encode(payload, secret, algorithm="HS256")
+	
+	return token
+
+async def verify_refresh_token(token:str)-> dict[str, Any]:
+	secret = _get_jws_secret()
+	try:
+		payload = jwt.decode(token, secret, algorithms=["HS256"])
+	except jwt.ExpiredSignatureError:
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Token expired",
+		)
+	except jwt.InvalidTokenError:
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Invalid token",
+		)
+
+	if not payload.get("type") or payload.get("type") != "refresh_token":
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Invalid token type",
+		)
+	if not payload.get("sub"):
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Token subject missing",
+		)
+
+	return payload
 

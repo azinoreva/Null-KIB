@@ -52,62 +52,6 @@ class BufferPayload(BaseModel):
     encrypted_payload: dict
     payload_hash: str
 
-class HeartbeatPayload(BaseModel):
-    user_id: str
-
-# -------------------------------------------------------------------------
-# ROUTE A: THE REAL-TIME TUNNEL (WEBSOCKETS)
-# -------------------------------------------------------------------------
-@router.websocket("/tunnel/{user_id}")
-async def websocket_tunnel_endpoint(
-    websocket: WebSocket, 
-    user_id: dict = Depends(require_jwe_auth), 
-    redis = Depends(get_redis_client)
-    ):
-
-    """
-    Long-lived protocol pipe. Validates credentials, flushes historical queue, 
-    and maintains the persistent socket line.
-    """
-
-    # NOTE: Insert client signature verification hooks here if required
-    await manager.register(user_id, websocket, redis)
-    try:
-        # Step 1: Immediate Catch-Up Delta Flush
-        # Check if any messages accumulated in the temporary Redis drop-box while offline
-        message_ids = await redis.smembers(f"queue:{user_id}")
-        
-        for msg_id in message_ids:
-            meta_raw = await redis.get(f"message:meta:{msg_id}")
-            payload = await redis.get(f"message:payload:{msg_id}")
-            
-            sync_frame = {
-                "message_id": msg_id,
-                "meta": json.loads(meta_raw) if meta_raw else None,
-                "encrypted_payload": json.loads(payload) if payload else None,  # Parse as dict, becomes None if > 24 hours expired
-                "status": "delivered" if payload else "expired"
-            }
-            
-            # Pipe frame to client and instantly pop from the server stack
-            await websocket.send_json(sync_frame)
-            await redis.srem(f"queue:{user_id}", msg_id)
-            if not payload:
-                # If payload expired, the metadata tracking can now be safely reaped
-                await redis.delete(f"message:meta:{msg_id}")
-
-        # Step 2: Continuous Traffic Keep-Alive Loop
-        while True:
-            # Keep socket hot, wait for inbound client events or text frames
-            data = await websocket.receive_text()
-            packet = json.loads(data)
-            
-            # Client can use the active WebSocket line to refresh its own presence
-            if packet.get("type") == "idg":
-                await redis.set(f"presence:{user_id}", "online", ex=60)
-
-    except WebSocketDisconnect:
-        manager.deregister(user_id, redis)
-
 # -------------------------------------------------------------------------
 # ROUTE B: THE EPHEMERAL DROP BOX (REST API BUFFER)
 # -------------------------------------------------------------------------
