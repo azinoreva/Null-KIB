@@ -3,7 +3,7 @@ import json
 import asyncio
 import time
 from uuid import uuid4
-from app.utility.auth import require_jwe_auth
+from app.utility.auth import require_jwe_auth_ws
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, HTTPException, status
 from pydantic import BaseModel
 from app.utility._redis import get_redis_client
@@ -17,6 +17,9 @@ class TunnelManager:
     def __init__(self):
         # Maps cryptographic public_key/id -> Active WebSocket instance
         self.live_connections: dict[str, WebSocket] = {}
+        # Holds references to background cleanup tasks so they aren't garbage
+        # collected mid-flight and so we can observe/log failures.
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def register(self, user_id: str, websocket: WebSocket, redis: Redis):
         await websocket.accept()
@@ -27,8 +30,19 @@ class TunnelManager:
     def deregister(self, user_id: str, redis: Redis):
         if user_id in self.live_connections:
             del self.live_connections[user_id]
-        # Clean up memory state via background thread so it doesn't block the connection thread
-        asyncio.create_task(redis.delete(f"presence:{user_id}"))
+        # Clean up memory state via background task so it doesn't block the
+        # connection thread. Keep a reference and log failures instead of
+        # letting them disappear silently.
+        task = asyncio.create_task(self._safe_delete_presence(user_id, redis))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _safe_delete_presence(self, user_id: str, redis: Redis):
+        try:
+            await redis.delete(f"presence:{user_id}")
+        except Exception as exc:
+            # Don't let a Redis hiccup during cleanup raise into the void.
+            print(f"[TunnelManager] failed to clear presence for {user_id}: {exc}")
 
     async def route_live_packet(self, target_id: str, payload: dict) -> bool:
         """Attempts an instantaneous memory injection to an active socket."""
@@ -58,38 +72,68 @@ class HeartbeatPayload(BaseModel):
 # -------------------------------------------------------------------------
 # ROUTE A: THE REAL-TIME TUNNEL (WEBSOCKETS)
 # -------------------------------------------------------------------------
-@router.websocket("/tunnel/{user_id}")
+@router.websocket("/tunnel")
 async def websocket_tunnel_endpoint(
-    websocket: WebSocket, 
-    user_id: dict = Depends(require_jwe_auth), 
-    redis = Depends(get_redis_client)
+    websocket: WebSocket,
+    token_payload: dict = Depends(require_jwe_auth_ws),
+    redis = Depends(get_redis_client),
     ):
-
     """
-    Long-lived protocol pipe. Validates credentials, flushes historical queue, 
+    Long-lived protocol pipe. Validates credentials, flushes historical queue,
     and maintains the persistent socket line.
-    """
 
-    # NOTE: Insert client signature verification hooks here if required
+    NOTE: auth is via require_jwe_auth_ws (query-param token), not
+    require_jwe_auth (Authorization header). React Native's WebSocket
+    implementation, and browsers, cannot reliably set custom headers on
+    a WS handshake -- so the token travels as ?token=... instead. See
+    ws_auth.py for the full rationale and the logging/short-expiry
+    tradeoffs that come with putting a token in a query string.
+
+    NOTE: require_jwe_auth_ws returns the raw JWT payload dict, e.g.
+    {"sub": "...", "iat": ..., "exp": ...} -- NOT just the user id.
+    We pull "sub" out here explicitly.
+
+    NOTE: the user identity is taken ONLY from the validated token,
+    not from any client-supplied path value. There is intentionally
+    no {user_id} path segment -- accepting a caller-supplied id here would
+    let one authenticated user impersonate another user's tunnel just by
+    changing the URL.
+    """
+    user_id = token_payload.get("sub")
+    if not user_id:
+        # require_jwe_auth_ws already guarantees "sub" is present (it raises
+        # 401 otherwise), but we don't trust that blindly across files --
+        # if that invariant ever changes, fail closed instead of using
+        # None as a dict key everywhere below.
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await manager.register(user_id, websocket, redis)
     try:
         # Step 1: Immediate Catch-Up Delta Flush
         # Check if any messages accumulated in the temporary Redis drop-box while offline
         message_ids = await redis.smembers(f"queue:{user_id}")
-        
+
         for msg_id in message_ids:
             meta_raw = await redis.get(f"message:meta:{msg_id}")
             payload = await redis.get(f"message:payload:{msg_id}")
-            
+
             sync_frame = {
                 "message_id": msg_id,
                 "meta": json.loads(meta_raw) if meta_raw else None,
                 "encrypted_payload": json.loads(payload) if payload else None,  # Parse as dict, becomes None if > 24 hours expired
                 "status": "delivered" if payload else "expired"
             }
-            
-            # Pipe frame to client and instantly pop from the server stack
-            await websocket.send_json(sync_frame)
+
+            # Pipe frame to client and instantly pop from the server stack.
+            # If the send fails partway through the flush (e.g. client
+            # disconnected mid-flush), don't mark/remove it as delivered --
+            # leave it queued so the client gets it on the next connect.
+            try:
+                await websocket.send_json(sync_frame)
+            except Exception:
+                break
+
             await redis.srem(f"queue:{user_id}", msg_id)
             if not payload:
                 # If payload expired, the metadata tracking can now be safely reaped
@@ -100,7 +144,7 @@ async def websocket_tunnel_endpoint(
             # Keep socket hot, wait for inbound client events or text frames
             data = await websocket.receive_text()
             packet = json.loads(data)
-            
+
             # Client can use the active WebSocket line to refresh its own presence
             if packet.get("type") == "idg":
                 await redis.set(f"presence:{user_id}", "online", ex=60)

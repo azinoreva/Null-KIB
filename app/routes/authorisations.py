@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, status, Header, Depends
 from app.models.user import UserCreate, UserSignUp
-from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, create_refresh_token, verify_refresh_token
+from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, create_refresh_token, verify_refresh_token, contains_token
 from uuid import uuid4
 from pydantic import BaseModel, Field
 from app.utility._redis import get_redis_client
@@ -82,12 +82,14 @@ class SignInReturn(BaseModel):
 @router.post("/sign-in", response_model=SignInReturn)
 async def sign_in(
     _change: UserSignUp,
-    user: str = Depends(decrypt_token),
+    user: str = Depends(contains_token),
     
     ):
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-    
+    # Now confirm if the user is legit
+    decrypt_token(token=user, password=_change.password)
+
     # if _change.expired == True and not _change.password:
     #     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password required to change expired token")
     # Handle this area later on. If someone tries to change password when their token has not really expired inform everyone on their contact list that they have changed. 

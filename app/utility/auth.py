@@ -1,12 +1,13 @@
 import hashlib, json, time, jwt
 from typing import Any
 from uuid import uuid4
-from fastapi import HTTPException, Request, Security, status
+from fastapi import HTTPException, Request, Security, status, WebSocket
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwcrypto import jwk, jwe
 from jwcrypto.common import base64url_encode
 from .config import settings
 from . import _redis
+
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -32,7 +33,10 @@ def create_access_token(user_id: str, expires_minutes: int ) -> str:
 	token = jwt.encode(payload, secret, algorithm="HS256")
 	return token
 
-async def verify_access_token(token: str) -> dict[str, Any]:
+async def verify_access_token(
+	request: Request,
+	token: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> dict[str, Any]:
 	secret = _get_jws_secret()
 	try:
 		payload = jwt.decode(token, secret, algorithms=["HS256"])
@@ -74,6 +78,82 @@ async def require_jwe_auth(request: Request,
 	request.state.user_id = payload.get("sub")
 
 	return payload
+
+
+
+
+
+async def require_jwe_auth_ws(websocket: WebSocket) -> dict[str, Any]:
+    """
+    WebSocket-flavored counterpart to require_jwe_auth.
+
+    Reads the token from the `token` query parameter instead of the
+    Authorization header, since RN/browser WebSocket clients can't
+    reliably set custom headers on the handshake.
+
+    Use as a dependency the same way require_jwe_auth is used:
+
+        @router.websocket("/tunnel")
+        async def websocket_tunnel_endpoint(
+            websocket: WebSocket,
+            token_payload: dict = Depends(require_jwe_auth_ws),
+            redis = Depends(get_redis_client),
+        ):
+            user_id = token_payload["sub"]
+            ...
+
+    On failure this closes the socket with code 1008 (policy violation)
+    and raises, mirroring require_jwe_auth's "fail with a 401-equivalent"
+    behavior as closely as a WebSocket handshake allows. FastAPI does not
+    let you return a normal HTTP 401 body once the handshake has started,
+    so closing the socket is the correct equivalent here.
+    """
+    token = websocket.query_params.get("token")
+
+    if not token or not token.strip():
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing token")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing token query parameter",
+        )
+
+    token = token.strip()
+    secret = _get_jws_secret()
+
+    try:
+        payload = jwt.decode(token, secret, algorithms=["HS256"])
+    except jwt.ExpiredSignatureError:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token expired")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token expired",
+        )
+    except jwt.InvalidTokenError:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+        )
+
+    if not payload.get("sub"):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token subject missing")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token subject missing",
+        )
+
+    # Reject refresh tokens here explicitly -- create_refresh_token sets
+    # type="refresh_token" and access tokens have no "type" key at all.
+    # Without this check, a leaked refresh token could be used to open a
+    # live tunnel, which is a stronger capability than it should grant.
+    if payload.get("type") == "refresh_token":
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Refresh tokens not accepted")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh tokens cannot be used for WebSocket auth",
+        )
+
+    return payload
 
 
 def _derive_encryption_key(password: str, salt: str, salt_version: str = "v1") -> jwk.JWK:
@@ -141,8 +221,19 @@ async def create_encrypted_token(user_id: str, password: str) -> dict[str, Any]:
 		"salt_version": salt_version,
 	}
 
+async def contains_token(
+		request: Request, 
+		credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
+		):
+	if not credentials or not credentials.credentials:
+		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+	token = credentials.credentials.strip()
+	if not token:
+		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+	return token
+	
 
-async def decrypt_token(token: str, password: str, salt_version: str = "v1") -> str:
+async def decrypt_token(token: str, password: str) -> str:
 	"""
 	Decrypt a JWE token using password and extracted salt.
 	
@@ -221,7 +312,10 @@ async def _invitation_signed_token(user_id: str) -> str:
 	return token
 
 
-async def verify_invitation_token(token: str) -> str | None:
+async def verify_invitation_token(
+	request: Request,
+	token: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
+	) -> str | None:
 	"""
 	Verify an invitation token and return the user_id if valid.
 	
@@ -268,32 +362,50 @@ def create_refresh_token(user_id, expires_minutes=None)-> str:
 	token = jwt.encode(payload, secret, algorithm="HS256")
 	
 	return token
+async def verify_refresh_token(
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
+) -> dict[str, Any]:
+    # 2. Check if credentials were provided in the header
+    if not credentials or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer token",
+        )
+        
+    token = credentials.credentials.strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer token",
+        )
 
-async def verify_refresh_token(token:str)-> dict[str, Any]:
-	secret = _get_jws_secret()
-	try:
-		payload = jwt.decode(token, secret, algorithms=["HS256"])
-	except jwt.ExpiredSignatureError:
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Token expired",
-		)
-	except jwt.InvalidTokenError:
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Invalid token",
-		)
+    # 3. Proceed with your existing verification logic using the extracted token
+    secret = _get_jws_secret()
+    try:
+        payload = jwt.decode(token, secret, algorithms=["HS256"])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token expired",
+        )
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+        )
 
-	if not payload.get("type") or payload.get("type") != "refresh_token":
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Invalid token type",
-		)
-	if not payload.get("sub"):
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Token subject missing",
-		)
+    if not payload.get("type") or payload.get("type") != "refresh_token":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token type",
+        )
+    if not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token subject missing",
+        )
 
-	return payload
+    
+    return {"user_id": payload.get("sub")}
+
 

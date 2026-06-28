@@ -62,6 +62,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 )
         return await call_next(request)
 
+    async def __call__(self, scope, receive, send):
+        # BaseHTTPMiddleware is built around the HTTP request/response cycle
+        # and does not reliably forward websocket lifecycle messages. Without
+        # this guard, a WS handshake passing through this middleware can fail
+        # to reach the router at all, which surfaces as a confusing 404
+        # rather than a clear error. Skip straight to the inner app for any
+        # non-http scope (e.g. "websocket", "lifespan").
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
 
 class EnforceJSONMiddleware(BaseHTTPMiddleware):
 	async def dispatch(self, request: Request, call_next):
@@ -90,6 +102,16 @@ class EnforceJSONMiddleware(BaseHTTPMiddleware):
 			)
 
 		return await call_next(request)
+
+	async def __call__(self, scope, receive, send):
+		# Same reasoning as RateLimitMiddleware.__call__ above: JSON
+		# content-type enforcement is meaningless for a websocket handshake
+		# and BaseHTTPMiddleware isn't built to carry websocket scopes
+		# through its dispatch cycle. Bypass entirely for non-http scopes.
+		if scope["type"] != "http":
+			await self.app(scope, receive, send)
+			return
+		await super().__call__(scope, receive, send)
 
 
 class BodySizeLimiter:
@@ -175,11 +197,7 @@ def create_app() -> FastAPI:
 
 	@app.on_event("startup")
 	async def startup_event():
-		"""Run DB migrations, then initialize database tables and Redis on startup."""
-		# NOTE: Migrations are executed as a separate deploy step using
-		# `scripts/run_migrations.sh` (or by your CI/CD). Do not run
-		# Alembic automatically inside the application process in
-		# production — this keeps startup deterministic and observable.
+		"""Initialize Redis on startup."""
 		await init_redis(settings.redis_url)
 		app.state.redis = get_redis_client()
 
