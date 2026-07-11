@@ -155,3 +155,9 @@ async def get_password_change_alert(
         "has_alert": False,
         "message": None
     }
+
+
+# OTher endpoints to create here. 
+# 1. User saves how many messages he wants on the list of inbox and if it exceeds this it should notify them that the messages are at capacity. 
+# 1b. User can set a time limit for how long messages should be kept in the inbox before they are deleted.
+# 

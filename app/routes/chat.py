@@ -67,21 +67,13 @@ async def buffer_offline_message(
     """
     HTTP REST Box. Used only when a client verifies the recipient is offline.
     Caches metadata cleanly, then locks the payload behind a strict 24-hour expiration window.
-    Maximum of 50 buffered messages per recipient before blocking further messages.
+    Later add the fact that the user can decide that he doesnt want messages to be buffered so there should be a redis saved stuff on list.
     """
     sender_id = user.get("sub")
     
     # 0. Generate unique message_id: UUID + timestamp
     message_id = make_message_id()
     
-    # 1. Check buffer limit (max 50 messages per recipient)
-    
-    queue_count = await redis.scard(f"queue:{msg.recipient_id}")
-    if queue_count >= 50:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="This user has not been online recently. To get their attengtion, send a ping!"
-        )
 
     # 2. Check if recipient unexpectedly came back online right before hit
     is_online = await redis.exists(f"presence:{msg.recipient_id}")
@@ -107,6 +99,7 @@ async def buffer_offline_message(
     await redis.set(f"message:meta:{message_id}-{msg.recipient_id}", json.dumps(meta), ex=259200)  # 3 days for metadata retention
     
     # 4. Write payload with explicit Time-To-Live (86400 seconds = 24 hours)
+    # Move this to database later. It should not sit here.
     await redis.set(f"message:payload:{message_id}-{sender_id}", json.dumps(msg.encrypted_payload), ex=86400)
     
     # 5. Map the tracking identifier to the user's offline incoming tracking block
@@ -219,17 +212,6 @@ async def check_presence_batch(
 # -------------------------------------------------------------------------
 # ROUTE D: QUEUE MANAGEMENT (VIEW & EDIT)
 # -------------------------------------------------------------------------
-class QueuedMessageInfo(BaseModel):
-    message_id: str
-    sender_id: str
-    timestamp: int
-    position: int
-
-class QueueCheckResponse(BaseModel):
-    recipient_id: str
-    messages: list[QueuedMessageInfo]
-    total_count: int
-    can_add: bool
 
 @router.get("/messages/queue/{recipient_id}")
 async def check_message_queue(
@@ -241,28 +223,13 @@ async def check_message_queue(
     Check all messages currently buffered for a recipient.
     Useful for clients to see queue status before attempting to add new messages.
     """
+    # user_id = user.get("sub")  --- May use this later dont know yet
     # Retrieve all message IDs in the queue
     message_ids = await redis.smembers(f"queue:{recipient_id}")
     messages = []
-    
-    # Fetch metadata for each message and sort by timestamp
-    msg_data = []
     for msg_id in message_ids:
-        meta_raw = await redis.get(f"message:meta:{msg_id}")
-        if meta_raw:
-            meta = json.loads(meta_raw)
-            msg_data.append((msg_id, meta))
-    
-    # Sort by timestamp (oldest first)
-    msg_data.sort(key=lambda x: x[1].get("timestamp", 0))
-    
-    for position, (msg_id, meta) in enumerate(msg_data):
-        messages.append(QueuedMessageInfo(
-            message_id=msg_id,
-            sender_id=meta.get("sender_id"),
-            timestamp=meta.get("timestamp", 0),
-            position=position + 1
-        ))
+        messages.append(msg_id)
+
     
     return {
         "recipient_id": recipient_id,
@@ -288,8 +255,8 @@ async def edit_buffered_message(
     sender_id = user.get("sub")
     
     # Check the recipients 
-    # Verify the message exists and belongs to the sender
-    meta_raw = await redis.get(f"message:meta:{payload.message_id}")
+    # Verify the message exists and belongs to the sender - This should be normally done in a worker to reduce load. Leave here for now.
+    meta_raw = await redis.get(f"message:meta:{payload.message_id}-{payload.recipients_id}")
     if not meta_raw:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -305,19 +272,21 @@ async def edit_buffered_message(
             detail="You can only edit your own messages"
         )
     
-    # Update payload and hash
-    await redis.set(f"message:meta:{payload.message_id}", json.dumps(meta))
-    await redis.set(f"message:payload:{payload.message_id}", json.dumps(payload.encrypted_payload), ex=86400)
+    # Update payload and metadata
+    await redis.set(f"message:meta:{payload.message_id}-{payload.recipients_id}", json.dumps(meta))
+    await redis.set(f"message:payload:{payload.message_id}-{sender_id}", json.dumps(payload.encrypted_payload), ex=86400)
     
     return {
         "status": "edited",
         "message_id": payload.message_id,
         "timestamp": meta.get("timestamp")
     }
-
-@router.delete("/messages/{message_id}")
+class RemovalModel(BaseModel):
+    message_id: str
+    recipient_id: str
+@router.delete("/delete")
 async def delete_buffered_message(
-    message_id: str,
+    removal: RemovalModel,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
@@ -327,39 +296,37 @@ async def delete_buffered_message(
     Only the original sender can delete their message.
     """
     sender_id = user.get("sub")
+    message_id = removal.message_id
+    recipient_id = removal.recipient_id
     
     # Verify the message exists and belongs to the sender
-    meta_raw = await redis.get(f"message:meta:{message_id}")
+    meta_raw = await redis.get(f"message:meta:{message_id}-{recipient_id}")
     if not meta_raw:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Message not found in buffer"
         )
     
-    meta = json.loads(meta_raw)
-    
-    # Verify sender owns this message
-    if meta.get("sender_id") != sender_id:
+    # Verify sender owns this message this can be found from the payload itself so no need to do json-loads
+    # Later when using database return the check using json.loads of the meta_raw to get the sender_id and compare with the current user_id
+    payload_raw = await redis.get(f"message:payload:{message_id}-{sender_id}")
+    if not payload_raw:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You can only delete your own messages"
         )
     
-    recipient_id = None
-    # Find which recipient's queue this message is in
-    all_recipients_queues = await redis.keys(f"queue:*")
-    for queue_key in all_recipients_queues:
-        if await redis.sismember(queue_key, message_id):
-            recipient_id = queue_key.split(":")[-1]
-            break
-    
     # Delete the message
-    if recipient_id:
-        await redis.srem(f"queue:{recipient_id}", message_id)
-    await redis.delete(f"message:meta:{message_id}")
-    await redis.delete(f"message:payload:{message_id}")
+    await redis.srem(f"queue:{recipient_id}", message_id)
+    await redis.delete(f"message:meta:{message_id}-{recipient_id}")
+    await redis.delete(f"message:payload:{message_id}-{sender_id}")
     
     return {
         "status": "deleted",
         "message_id": message_id
     }
+
+
+class updatesModel(BaseModel):
+    new_encrypted_payload: dict
+    
