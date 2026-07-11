@@ -4,6 +4,7 @@ import asyncio
 import time
 from uuid import uuid4
 from app.utility.auth import require_jwe_auth_ws
+from app.log import logger
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, HTTPException, status
 from pydantic import BaseModel
 from app.utility._redis import get_redis_client
@@ -22,12 +23,15 @@ class TunnelManager:
         self._background_tasks: set[asyncio.Task] = set()
 
     async def register(self, user_id: str, websocket: WebSocket, redis: Redis):
+        logger.info("Registering websocket for user %s", user_id)
         await websocket.accept()
         self.live_connections[user_id] = websocket
         # Seed immediate presence state in Redis
         await redis.set(f"presence:{user_id}", "online", ex=60)
+        logger.info("User %s registered and presence set in redis", user_id)
 
     def deregister(self, user_id: str, redis: Redis):
+        logger.info("Deregistering websocket for user %s", user_id)
         if user_id in self.live_connections:
             del self.live_connections[user_id]
         # Clean up memory state via background task so it doesn't block the
@@ -42,7 +46,7 @@ class TunnelManager:
             await redis.delete(f"presence:{user_id}")
         except Exception as exc:
             # Don't let a Redis hiccup during cleanup raise into the void.
-            print(f"[TunnelManager] failed to clear presence for {user_id}: {exc}")
+            logger.exception("[TunnelManager] failed to clear presence for %s: %s", user_id, exc)
 
     async def route_live_packet(self, target_id: str, payload: dict) -> bool:
         """Attempts an instantaneous memory injection to an active socket."""
@@ -50,9 +54,11 @@ class TunnelManager:
             try:
                 websocket = self.live_connections[target_id]
                 await websocket.send_json(payload)
+                logger.info("Routed live packet to %s", target_id)
                 return True
             except Exception:
                 # Socket died abruptly before we could send
+                logger.exception("Failed to route live packet to %s", target_id)
                 return False
         return False
 
@@ -99,6 +105,7 @@ async def websocket_tunnel_endpoint(
     let one authenticated user impersonate another user's tunnel just by
     changing the URL.
     """
+    logger.info("Incoming websocket connection request from token subject: %s", token_payload.get("sub"))
     user_id = token_payload.get("sub")
     if not user_id:
         # require_jwe_auth_ws already guarantees "sub" is present (it raises
@@ -109,6 +116,7 @@ async def websocket_tunnel_endpoint(
         return
 
     await manager.register(user_id, websocket, redis)
+    logger.info("Websocket accepted for user %s", user_id)
     try:
         # Step 1: Immediate Catch-Up Delta Flush
         # Check if any messages accumulated in the temporary Redis drop-box while offline
@@ -132,6 +140,7 @@ async def websocket_tunnel_endpoint(
             try:
                 await websocket.send_json(sync_frame)
             except Exception:
+                logger.exception("Failed while flushing queued message %s to user %s", msg_id, user_id)
                 break
 
             await redis.srem(f"queue:{user_id}", msg_id)
@@ -146,8 +155,12 @@ async def websocket_tunnel_endpoint(
             packet = json.loads(data)
 
             # Client can use the active WebSocket line to refresh its own presence
+            logger.debug("Received packet from %s: %s", user_id, packet)
+
             if packet.get("type") == "idg":
                 await redis.set(f"presence:{user_id}", "online", ex=60)
+                logger.info("Heartbeat received from %s", user_id)
 
     except WebSocketDisconnect:
+        logger.info("WebsocketDisconnect for user %s", user_id)
         manager.deregister(user_id, redis)

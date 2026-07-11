@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from pathlib import Path
-from app.log import logging
+from app.log import logger
 from app.utility.limiter import Limiter
 from app.utility._redis import get_redis_client, close_redis, init_redis
 from app.rules import rules
@@ -200,11 +200,13 @@ def create_app() -> FastAPI:
 		"""Initialize Redis on startup."""
 		await init_redis(settings.redis_url)
 		app.state.redis = get_redis_client()
+		logger.info("Startup: Redis initialized and stored on app.state.redis")
 
 	@app.on_event("shutdown")
 	async def shutdown_event():
 		"""Dispose database and Redis connections on shutdown."""
 		await close_redis()
+		logger.info("Shutdown: Redis connection closed")
 
 	@app.get("/")
 	async def root() -> dict:

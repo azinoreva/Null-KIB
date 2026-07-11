@@ -5,12 +5,15 @@ import time
 from uuid import uuid4
 from app.utility.auth import require_jwe_auth
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from app.utility._redis import get_redis_client
 from redis.asyncio import Redis
 
 router = APIRouter(prefix="", tags=["messages"])
 
+def make_message_id():
+    """Generate a unique message ID using UUID and timestamp."""
+    return f"{uuid4().hex}_{int(time.time() * 1000)}"
 
 class ActiveTunnelManager:
     """Manages active live memory links (WebSockets) for real-time packet tunneling."""
@@ -48,9 +51,9 @@ manager = ActiveTunnelManager()
 # DATA ARCHITECTURE (SCHEMAS)
 # -------------------------------------------------------------------------
 class BufferPayload(BaseModel):
-    recipient_id: str
+    recipient_id: str = Field(..., max_length=36, description="The UUID of the recipient user")
     encrypted_payload: dict
-    payload_hash: str
+    nonce: str  = Field(..., max_length=36) 
 
 # -------------------------------------------------------------------------
 # ROUTE B: THE EPHEMERAL DROP BOX (REST API BUFFER)
@@ -69,14 +72,15 @@ async def buffer_offline_message(
     sender_id = user.get("sub")
     
     # 0. Generate unique message_id: UUID + timestamp
-    message_id = f"{uuid4().hex}_{int(time.time() * 1000)}"
+    message_id = make_message_id()
     
     # 1. Check buffer limit (max 50 messages per recipient)
+    
     queue_count = await redis.scard(f"queue:{msg.recipient_id}")
     if queue_count >= 50:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Message buffer limit reached (50 messages max). Check /messages/queue/{recipient_id} to see buffered messages and edit one to replace it."
+            detail="This user has not been online recently. To get their attengtion, send a ping!"
         )
 
     # 2. Check if recipient unexpectedly came back online right before hit
@@ -85,25 +89,25 @@ async def buffer_offline_message(
         # Fast-path fallback: Push it through the active connection channel instead
         live_packet = {
             "message_id": message_id,
-            "meta": {"sender_id": sender_id, "payload_hash": msg.payload_hash},
+            "sender_id": sender_id,
             "encrypted_payload": msg.encrypted_payload,
-            "status": "delivered"
+            "nonce": msg.nonce
         }
         success = await manager.route_live_packet(msg.recipient_id, live_packet)
         if success:
             return {"status": "rerouted_live", "message_id": message_id}
 
-    # 3. Write permanent metadata trace (required to render the delayed 'Null' layout frame)
+    # 3. Write semi-permanent metadata trace (required to render the delayed 'Null' layout frame)
     meta = {
         "sender_id": sender_id, 
-        "payload_hash": msg.payload_hash, 
         "message_id": message_id,
+        "status": "queued",
         "timestamp": int(time.time() * 1000)
     }
-    await redis.set(f"message:meta:{message_id}", json.dumps(meta))
+    await redis.set(f"message:meta:{message_id}-{msg.recipient_id}", json.dumps(meta), ex=259200)  # 3 days for metadata retention
     
     # 4. Write payload with explicit Time-To-Live (86400 seconds = 24 hours)
-    await redis.set(f"message:payload:{message_id}", json.dumps(msg.encrypted_payload), ex=86400)
+    await redis.set(f"message:payload:{message_id}-{sender_id}", json.dumps(msg.encrypted_payload), ex=86400)
     
     # 5. Map the tracking identifier to the user's offline incoming tracking block
     await redis.sadd(f"queue:{msg.recipient_id}", message_id)
@@ -143,7 +147,7 @@ class BufferedMessage(BaseModel):
     message_id: str
     sender_id: str
     encrypted_payload: dict
-    payload_hash: str
+    nonce: str
     status: str
 
 class InboxResponse(BaseModel):
@@ -167,25 +171,33 @@ async def get_buffered_messages(
     messages = []
     
     for msg_id in message_ids:
-        meta_raw = await redis.get(f"message:meta:{msg_id}")
-        payload_raw = await redis.get(f"message:payload:{msg_id}")
-        
-        if meta_raw and payload_raw:
+        meta_raw = await redis.get(f"message:meta:{msg_id}-{user_id}")
+        # Now read meta_raw to get the sender_id for payload retrieval
+        if meta_raw:
             meta = json.loads(meta_raw)
-            payload = json.loads(payload_raw)
-            
-            messages.append(BufferedMessage(
-                message_id=msg_id,
-                sender_id=meta.get("sender_id"),
-                encrypted_payload=payload,
-                payload_hash=meta.get("payload_hash"),
-                status="queued"
-            ))
-            
-            # Clear from buffer after successful retrieval
-            await redis.srem(f"queue:{user_id}", msg_id)
-            await redis.delete(f"message:meta:{msg_id}")
-            await redis.delete(f"message:payload:{msg_id}")
+            sender_id = meta.get("sender_id")
+            payload_raw = await redis.get(f"message:payload:{msg_id}-{sender_id}")
+            if not payload_raw:
+                # If payload is missing, remove the stale meta entry
+                await redis.delete(f"message:meta:{msg_id}-{user_id}")
+                await redis.srem(f"queue:{user_id}", msg_id)
+                continue
+            if payload_raw:
+                payload = json.loads(payload_raw)
+                messages.append(BufferedMessage(
+                    message_id=msg_id,
+                    sender_id=sender_id,
+                    encrypted_payload=payload,
+                    nonce=meta.get("nonce"),
+                    status="queued"
+                ))
+                # Clear from buffer after successful retrieval
+                await redis.srem(f"queue:{user_id}", msg_id)
+                await redis.delete(f"message:meta:{msg_id}-{user_id}")
+                await redis.delete(f"message:payload:{msg_id}-{sender_id}")
+
+        
+    
         else:
             # Message expired, remove stale entry
             await redis.srem(f"queue:{user_id}", msg_id)
@@ -211,7 +223,6 @@ class QueuedMessageInfo(BaseModel):
     message_id: str
     sender_id: str
     timestamp: int
-    payload_hash: str
     position: int
 
 class QueueCheckResponse(BaseModel):
@@ -222,6 +233,7 @@ class QueueCheckResponse(BaseModel):
 
 @router.get("/messages/queue/{recipient_id}")
 async def check_message_queue(
+    recipient_id: str,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
@@ -229,7 +241,6 @@ async def check_message_queue(
     Check all messages currently buffered for a recipient.
     Useful for clients to see queue status before attempting to add new messages.
     """
-    recipient_id = user.get("sub")
     # Retrieve all message IDs in the queue
     message_ids = await redis.smembers(f"queue:{recipient_id}")
     messages = []
@@ -250,24 +261,21 @@ async def check_message_queue(
             message_id=msg_id,
             sender_id=meta.get("sender_id"),
             timestamp=meta.get("timestamp", 0),
-            payload_hash=meta.get("payload_hash"),
             position=position + 1
         ))
     
-    return QueueCheckResponse(
-        recipient_id=recipient_id,
-        messages=messages,
-        total_count=len(messages),
-        can_add=len(messages) < 50
-    )
+    return {
+        "recipient_id": recipient_id,
+        "can_add": len(messages) < 50
+    }
 
 class EditMessagePayload(BaseModel):
     encrypted_payload: dict
-    payload_hash: str
+    message_id: str
+    recipients_id: str
 
-@router.put("/messages/{message_id}")
+@router.put("/messages")
 async def edit_buffered_message(
-    message_id: str,
     payload: EditMessagePayload,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
@@ -279,8 +287,9 @@ async def edit_buffered_message(
     """
     sender_id = user.get("sub")
     
+    # Check the recipients 
     # Verify the message exists and belongs to the sender
-    meta_raw = await redis.get(f"message:meta:{message_id}")
+    meta_raw = await redis.get(f"message:meta:{payload.message_id}")
     if not meta_raw:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -297,13 +306,12 @@ async def edit_buffered_message(
         )
     
     # Update payload and hash
-    meta["payload_hash"] = payload.payload_hash
-    await redis.set(f"message:meta:{message_id}", json.dumps(meta))
-    await redis.set(f"message:payload:{message_id}", json.dumps(payload.encrypted_payload), ex=86400)
+    await redis.set(f"message:meta:{payload.message_id}", json.dumps(meta))
+    await redis.set(f"message:payload:{payload.message_id}", json.dumps(payload.encrypted_payload), ex=86400)
     
     return {
         "status": "edited",
-        "message_id": message_id,
+        "message_id": payload.message_id,
         "timestamp": meta.get("timestamp")
     }
 

@@ -136,7 +136,8 @@ async def invitation_count(
     ):
     inviter_user_id = user.get("sub")
     remaining_invite = await redis.get(f"remaining_invite{inviter_user_id}")
-    
+    if not remaining_invite:
+        remaining_invite = 5
     time_left = await redis.ttl(f"remaining_invite{inviter_user_id}")
     time_exp= round((int(time_left)/3600))
     

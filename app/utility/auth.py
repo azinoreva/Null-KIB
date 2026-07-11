@@ -2,11 +2,13 @@ import hashlib, json, time, jwt
 from typing import Any
 from uuid import uuid4
 from fastapi import HTTPException, Request, Security, status, WebSocket
+from app.log import logger
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwcrypto import jwk, jwe
 from jwcrypto.common import base64url_encode
 from .config import settings
 from . import _redis
+import traceback
 
 
 
@@ -34,8 +36,7 @@ def create_access_token(user_id: str, expires_minutes: int ) -> str:
 	return token
 
 async def verify_access_token(
-	request: Request,
-	token: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+	token: str
 ) -> dict[str, Any]:
 	secret = _get_jws_secret()
 	try:
@@ -84,76 +85,54 @@ async def require_jwe_auth(request: Request,
 
 
 async def require_jwe_auth_ws(websocket: WebSocket) -> dict[str, Any]:
-    """
-    WebSocket-flavored counterpart to require_jwe_auth.
+	
+	token = websocket.query_params.get("token")
+	if not token or not token.strip():
+		logger.warning("WebSocket auth failed: missing token from %s", websocket.client)
+		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing token")
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Missing token query parameter",
+		)
+	token = token.strip()
+	secret = _get_jws_secret()
+	
+	try:
+		payload = jwt.decode(token, secret, algorithms=["HS256"])
+	except jwt.ExpiredSignatureError:
+		logger.warning("WebSocket auth failed: token expired for client %s", websocket.client)
+		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token expired")
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Token expired",
+		)
+	except jwt.InvalidTokenError as e:
+		logger.warning("WebSocket auth failed: invalid token from %s (%s)", websocket.client, e)
+		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Invalid token",
+		)
 
-    Reads the token from the `token` query parameter instead of the
-    Authorization header, since RN/browser WebSocket clients can't
-    reliably set custom headers on the handshake.
-
-    Use as a dependency the same way require_jwe_auth is used:
-
-        @router.websocket("/tunnel")
-        async def websocket_tunnel_endpoint(
-            websocket: WebSocket,
-            token_payload: dict = Depends(require_jwe_auth_ws),
-            redis = Depends(get_redis_client),
-        ):
-            user_id = token_payload["sub"]
-            ...
-
-    On failure this closes the socket with code 1008 (policy violation)
-    and raises, mirroring require_jwe_auth's "fail with a 401-equivalent"
-    behavior as closely as a WebSocket handshake allows. FastAPI does not
-    let you return a normal HTTP 401 body once the handshake has started,
-    so closing the socket is the correct equivalent here.
-    """
-    token = websocket.query_params.get("token")
-
-    if not token or not token.strip():
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing token")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing token query parameter",
-        )
-
-    token = token.strip()
-    secret = _get_jws_secret()
-
-    try:
-        payload = jwt.decode(token, secret, algorithms=["HS256"])
-    except jwt.ExpiredSignatureError:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token expired")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token expired",
-        )
-    except jwt.InvalidTokenError:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token",
-        )
-
-    if not payload.get("sub"):
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token subject missing")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token subject missing",
-        )
-
+	if not payload.get("sub"):
+		logger.warning("WebSocket auth failed: token missing sub claim from %s", websocket.client)
+		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token subject missing")
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Token subject missing",
+		)
+	
     # Reject refresh tokens here explicitly -- create_refresh_token sets
-    # type="refresh_token" and access tokens have no "type" key at all.
-    # Without this check, a leaked refresh token could be used to open a
-    # live tunnel, which is a stronger capability than it should grant.
-    if payload.get("type") == "refresh_token":
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Refresh tokens not accepted")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh tokens cannot be used for WebSocket auth",
-        )
 
-    return payload
+	if payload.get("type") == "refresh_token":
+		logger.warning("WebSocket auth failed: refresh token used from %s", websocket.client)
+		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Refresh tokens not accepted")
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Refresh tokens cannot be used for WebSocket auth",
+		)
+	
+	return payload
 
 
 def _derive_encryption_key(password: str, salt: str, salt_version: str = "v1") -> jwk.JWK:
