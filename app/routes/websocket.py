@@ -24,6 +24,16 @@ class TunnelManager:
 
     async def register(self, user_id: str, websocket: WebSocket, redis: Redis):
         logger.info("Registering websocket for user %s", user_id)
+
+        # Enforce one WebSocket per user — close any existing connection
+        old_ws = self.live_connections.get(user_id)
+        if old_ws is not None:
+            logger.info("Closing existing websocket for user %s", user_id)
+            try:
+                await old_ws.close(code=status.WS_1008_POLICY_VIOLATION, reason="Replaced by new connection")
+            except Exception:
+                pass  # Already dead — nothing to clean up
+
         await websocket.accept()
         self.live_connections[user_id] = websocket
         # Seed immediate presence state in Redis

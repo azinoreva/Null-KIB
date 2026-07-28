@@ -1,6 +1,9 @@
 import time
 from app.utility.lua_script import Script as LUA_SCRIPT
 from app.utility._redis import get_redis_client
+from fastapi import HTTPException
+import time, json
+from redis.exceptions import WatchError
 
 
 
@@ -82,3 +85,77 @@ class Limiter:
 
         return allowed, stage
     
+
+
+
+def back_off_keys(key: str):
+    now = time.time()
+    if key == "first":
+        return {"trench": 1, "key": "second", "ttl": now + 3 * 60}
+    if key == "second":
+        return {"trench": 2, "key": "third", "ttl": now + 15 * 60}
+    if key == "third":
+        return {"trench": 3, "key": "fourth", "ttl": now + 60 * 60}
+    if key == "fourth":
+        return {"trench": 4, "key": "fifth", "ttl": now + 24 * 3600}
+    if key == "fifth":
+        return {"trench": 5, "key": "first", "ttl": now + 30}
+
+async def exponential_backoff(redis, phone: str) -> bool:
+    backoff_key = f"backoff:{phone}"
+    LONG_TTL = 7 * 24 * 3600   # 7 days – only for housekeeping
+    retries = 3
+
+    for attempt in range(retries):
+        # 1. Watch the key – Redis will abort the transaction if it changes
+        await redis.watch(backoff_key)
+
+        # 2. Read current state
+        current_raw = await redis.get(backoff_key)
+        now = time.time()
+
+        new_data = None
+        block_until = None
+
+        if current_raw is None:
+            # First request ever – initialise
+            new_data = back_off_keys("first")
+        else:
+            current = json.loads(current_raw)
+            if now < current["ttl"]:
+                # Still in cooldown – block
+                block_until = current["ttl"]
+            else:
+                # Cooldown expired – advance to the next level
+                new_data = back_off_keys(current["key"])
+
+        # 3. If blocking, we did not change anything – just raise and stop
+        if block_until is not None:
+            remaining = int(block_until - now) + 1
+            raise HTTPException(429, f"Too many requests, try again in {remaining} seconds")
+
+        # 4. Prepare the transaction
+        pipeline = redis.pipeline()
+        pipeline.multi()
+        pipeline.set(backoff_key, json.dumps(new_data), ex=LONG_TTL)
+
+        try:
+            # 5. Execute – if the watched key was modified, WatchError is raised
+            await pipeline.execute()
+            return True
+        except WatchError:
+            # Conflict – another request changed the key. Retry.
+            continue
+
+    # 6. Fallback (should rarely happen): if all retries fail, do a plain SET
+    # This is a best‑effort; for rate‑limiting, occasional double‑advance is acceptable.
+    if new_data is None:
+        # Re‑read without watch as a last resort
+        current_raw = await redis.get(backoff_key)
+        if current_raw is None:
+            new_data = back_off_keys("first")
+        else:
+            current = json.loads(current_raw)
+            new_data = back_off_keys(current["key"]) if now >= current["ttl"] else back_off_keys("first")
+    await redis.set(backoff_key, json.dumps(new_data), ex=LONG_TTL)
+    return True

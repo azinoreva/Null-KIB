@@ -157,7 +157,37 @@ async def get_password_change_alert(
     }
 
 
+
+@router.post("/push-notification-token")
+async def set_push_notification_token(
+    token: str = Field(..., description="Push notification token for the user"),
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client)
+):
+    """
+    Store the user's push notification token in Redis.
+    This token can be used to send push notifications to the user.
+    
+    Returns: Success message
+    """
+    user_id = user.get("sub")
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid user"
+        )
+    
+    # Store the push notification token in Redis with a TTL of 30 days (2592000 seconds)
+    await redis.set(f"push_token:{user_id}", token, ex=2592000)
+    
+    return {
+        "status": "success",
+        "message": "Push notification token stored successfully."
+    }
+
 # OTher endpoints to create here. 
 # 1. User saves how many messages he wants on the list of inbox and if it exceeds this it should notify them that the messages are at capacity. 
 # 1b. User can set a time limit for how long messages should be kept in the inbox before they are deleted.
 # 
+
+

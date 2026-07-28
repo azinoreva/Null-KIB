@@ -5,10 +5,58 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 from app.utility._redis import get_redis_client
 from redis.asyncio import Redis
-
+import random
+from app.utility.mails_n_sms import send_otp_sms
+from app.utility.limiter import Limiter
 
 
 router = APIRouter()
+
+def normalize_phone_number(phone_number: str) -> str:
+    #i need it in the format of 2341234567890
+    if phone_number.startswith("+"):
+        phone_number = phone_number[1:]  # Remove the '+' sign
+    if phone_number.startswith("0"):
+        phone_number = phone_number[1:]  # Remove the leading '0'
+    return phone_number
+class UserCreate(BaseModel):
+    phone_number: str = Field(..., min_length=10, max_length=15)
+
+
+@router.post("/create-new-user-preprocess")
+async def create_new_user_preprocess(
+    user: UserCreate,
+    redis: Redis = Depends(get_redis_client)
+):
+    """
+    This endpoint checks if the phone number already exists and if it does not, it generates a 6 digit pin that expires in 10 minutes
+    """
+    phone_number = normalize_phone_number(user.phone_number)
+    pin = random.randint(100000, 999999)  # Generate a 6-digit pin
+
+    # Send to appropriate service to send the pin to the user via SMS or other means
+    await send_otp_sms(phone_number=phone_number, otp=str(pin))
+
+    # Set the pin in Redis for 10 minutes
+    await redis.set(f"otp_{phone_number}", pin, ex=600)  # 600 seconds = 10 minutes
+
+    return user
+
+class UserCreatePostProcess(UserCreate):
+    pin: str = Field(..., min_length=6, max_length=6)
+    password: str = Field(..., min_length=8, max_length=20)
+
+@router.post("/create-new-user-postprocess")
+async def create_new_user_postprocess(
+    user: UserCreatePostProcess,
+    redis: Redis = Depends(get_redis_client)
+):
+# Lets do exponential backoff for this using redis so the user does not waste our sms. 
+    phone_number = normalize_phone_number(user.phone_number)
+
+
+
+
 
 # the user must have quota. Daily quota of 5 invites.  
 class InviteUserReturn(BaseModel):
