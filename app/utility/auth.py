@@ -154,7 +154,7 @@ def _derive_encryption_key(password: str, salt: str, salt_version: str = "v1") -
 	return jwk.JWK(kty="oct", k=base64url_encode(key_bytes))
 
 
-async def create_encrypted_token(user_id: str, password: str) -> dict[str, Any]:
+async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]:
 	"""
 	Create a user_id and encrypt it in a JWE token.
 	
@@ -176,12 +176,9 @@ async def create_encrypted_token(user_id: str, password: str) -> dict[str, Any]:
 	# Derive encryption key from password and salt
 	key = _derive_encryption_key(password, salt, salt_version)
 	
-	# Create payload with 90-day expiration - REMOVE password from here!
-	issued_at = int(time.time())
+
 	payload: dict[str, Any] = {
-		"user_id": user_id,
-		"iat": issued_at,
-		"exp": issued_at + (90 * 24 * 60 * 60),  # 90 days
+		**details
 	}
 	
 	plaintext = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -195,24 +192,23 @@ async def create_encrypted_token(user_id: str, password: str) -> dict[str, Any]:
 	formatted_token = f"{salt_with_version}:{encrypted_token}"
 	
 	return {
-		"token": formatted_token,
-		"user_id": user_id,
+		"security_token": formatted_token,
 		"salt_version": salt_version,
 	}
 
-async def contains_token(
-		request: Request, 
-		credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
-		):
-	if not credentials or not credentials.credentials:
-		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-	token = credentials.credentials.strip()
-	if not token:
-		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-	return token
+# async def contains_token(
+# 		request: Request, 
+# 		credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
+# 		):
+# 	if not credentials or not credentials.credentials:
+# 		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+# 	token = credentials.credentials.strip()
+# 	if not token:
+# 		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+# 	return token
 	
 
-async def decrypt_token(token: str, password: str) -> str:
+async def decrypt_token(token: str, password: str) -> dict:
 	"""
 	Decrypt a JWE token using password and extracted salt.
 	
@@ -225,7 +221,7 @@ async def decrypt_token(token: str, password: str) -> str:
 		Payload dict on success, False on decryption failure
 	"""
 	try:
-		if len(password) > 15:
+		if len(password) > 20:
 			raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be max 15 characters")
 		
 		# Parse token format: version:salt:jwe_token
@@ -244,12 +240,11 @@ async def decrypt_token(token: str, password: str) -> str:
 		jwe_obj.decrypt(key)
 		payload = json.loads(jwe_obj.payload.decode("utf-8"))
 		
-		# Verify expiration
-		exp = payload.get("exp")
-		if not isinstance(exp, int) or exp < int(time.time()):
-			raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired")
-		
-		return payload.get("user_id")
+		# Return user_id and the full document
+
+		return {
+			**payload
+		  }
 		
 	except Exception:
 		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
