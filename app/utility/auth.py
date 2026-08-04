@@ -324,6 +324,7 @@ async def verify_invitation_token(
 	
 	return user_id
 
+
 def create_refresh_token(user_id, expires_minutes=None)-> str:
 	exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
 	secret = _get_jws_secret()
@@ -336,6 +337,7 @@ def create_refresh_token(user_id, expires_minutes=None)-> str:
 	token = jwt.encode(payload, secret, algorithm="HS256")
 	
 	return token
+
 async def verify_refresh_token(
     credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
 ) -> dict[str, Any]:

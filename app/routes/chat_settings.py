@@ -1,13 +1,14 @@
-import json, time
+import json, time, hashlib, secrets
 from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends
 from pydantic import BaseModel, Field
 from app.utility.auth import decrypt_token, create_encrypted_token, require_jwe_auth
 from app.utility._redis import get_redis_client
 from redis.asyncio import Redis
-from app.routes.authorisations import verify_password, hash_password
+from app.routes.authorisations import verify_password, hash_password, normalize_phone_number
 from enum import Enum
 from app.utility.expo import send_push_message
+from app.utility.mails_n_sms import send_otp_sms
 
 router = APIRouter(prefix="/account", tags=["account"])
 
@@ -192,3 +193,276 @@ async def send_push_notification(
         "status": "success",
         "message": "Notification sent successfully."
     }
+
+
+
+class PhoneAction(str, Enum):
+    REMOVE = "remove"
+    UPDATE = "update"
+
+
+class PhoneStep(str, Enum):
+    REQUEST = "request"
+    VERIFY = "verify"
+
+
+class PhoneNumber(BaseModel):
+    step: PhoneStep
+    phone_number: str = Field(
+        ...,
+        min_length=10,
+        max_length=15
+    )
+    action: PhoneAction
+
+    new_phone_number: Optional[str] = Field(
+        None,
+        min_length=10,
+        max_length=15
+    )
+
+    otp: Optional[str] = Field(
+        None,
+        max_length=10
+    )
+
+
+def hash_otp(otp: str):
+    return hashlib.sha256(
+        otp.encode()
+    ).hexdigest()
+
+
+@router.post("/edit-phone")
+async def edit_my_phone_number(
+    payload: PhoneNumber,
+    user: dict = Depends(require_jwe_auth),
+    redis = Depends(get_redis_client)
+):
+    user_id = user.get("sub")
+
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid user"
+        )
+
+
+    # Get user
+    user_data_str = await redis.hget(
+        "users",
+        user_id
+    )
+
+    if not user_data_str:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
+
+    try:
+        user_data = json.loads(user_data_str)
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=500,
+            detail="Corrupt user data"
+        )
+
+
+    current_phone = user_data.get("phone_number")
+
+
+    #
+    # STEP 1: SEND OTP
+    #
+    if payload.step == PhoneStep.REQUEST:
+
+        normalized_current = normalize_phone_number(
+            payload.phone_number
+        )
+
+
+        # verify old phone belongs to user
+        if current_phone != normalized_current:
+            raise HTTPException(
+                status_code=400,
+                detail="Current phone number does not match"
+            )
+
+
+        if payload.action == PhoneAction.UPDATE:
+
+            if not payload.new_phone_number:
+                raise HTTPException(
+                    status_code=400,
+                    detail="New phone number required"
+                )
+
+
+            new_phone = normalize_phone_number(
+                payload.new_phone_number
+            )
+
+
+            if new_phone == current_phone:
+                raise HTTPException(
+                    status_code=400,
+                    detail="New number must differ"
+                )
+
+
+            # check duplicate
+            existing_user = await redis.hget(
+                "phone_numbers",
+                new_phone
+            )
+
+
+            if existing_user and existing_user != user_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Phone number already registered"
+                )
+
+
+        else:
+            new_phone = None
+
+
+        otp = str(
+            secrets.randbelow(900000) + 100000
+        )
+
+
+        pending = {
+            "action": payload.action.value,
+            "new_phone_number": new_phone,
+            "otp_hash": hash_otp(otp)
+        }
+
+
+        await redis.setex(
+            f"phone_change:{user_id}",
+            300,
+            json.dumps(pending)
+        )
+
+
+        #
+        # Replace with your SMS provider
+        #
+        await send_otp_sms(
+            payload.phone_number,
+            otp
+        )
+
+
+        return {
+            "status": "otp_sent",
+            "message": "Verification code sent"
+        }
+
+
+    #
+    # STEP 2: VERIFY OTP
+    #
+    if payload.step == PhoneStep.VERIFY:
+
+
+        if not payload.otp:
+            raise HTTPException(
+                status_code=400,
+                detail="OTP required"
+            )
+
+
+        pending_str = await redis.get(
+            f"phone_change:{user_id}"
+        )
+
+
+        if not pending_str:
+            raise HTTPException(
+                status_code=400,
+                detail="OTP expired or not requested"
+            )
+
+
+        pending = json.loads(pending_str)
+
+
+        if hash_otp(payload.otp) != pending["otp_hash"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid OTP"
+            )
+
+
+        action = pending["action"]
+
+
+        #
+        # REMOVE PHONE
+        #
+        if action == PhoneAction.REMOVE.value:
+
+            if current_phone:
+                await redis.hdel(
+                    "phone_numbers",
+                    current_phone
+                )
+
+            user_data.pop(
+                "phone_number",
+                None
+            )
+
+
+        #
+        # UPDATE PHONE
+        #
+        elif action == PhoneAction.UPDATE.value:
+
+            new_phone = pending["new_phone_number"]
+
+
+            # remove old index
+            if current_phone:
+                await redis.hdel(
+                    "phone_numbers",
+                    current_phone
+                )
+
+
+            user_data["phone_number"] = new_phone
+
+
+            # create new index
+            await redis.hset(
+                "phone_numbers",
+                new_phone,
+                user_id
+            )
+
+
+        await redis.hset(
+            "users",
+            user_id,
+            json.dumps(user_data)
+        )
+
+
+        await redis.delete(
+            f"phone_change:{user_id}"
+        )
+
+
+        return {
+            "status": "success",
+            "message": (
+                "Phone removed successfully"
+                if action == PhoneAction.REMOVE.value
+                else "Phone updated successfully"
+            )
+        }

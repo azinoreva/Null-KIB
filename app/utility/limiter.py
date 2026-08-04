@@ -2,7 +2,7 @@ import time
 from app.utility.lua_script import Script as LUA_SCRIPT
 from app.utility._redis import get_redis_client
 from fastapi import HTTPException
-import time, json
+import time, json, uuid
 from redis.exceptions import WatchError
 
 
@@ -158,4 +158,102 @@ async def exponential_backoff(redis, phone: str) -> bool:
             current = json.loads(current_raw)
             new_data = back_off_keys(current["key"]) if now >= current["ttl"] else back_off_keys("first")
     await redis.set(backoff_key, json.dumps(new_data), ex=LONG_TTL)
+    return True
+
+
+
+
+
+
+
+GB = 1024 * 1024 * 1024
+
+
+UPLOAD_THRESHOLDS = [
+    (2 * GB, 5 * 60),      # 2GB -> 5 minutes
+    (3 * GB, 10 * 60),     # 3GB -> 10 minutes
+    (4 * GB, 20 * 60),     # 4GB -> 20 minutes
+    (5 * GB, 30 * 60),     # 5GB -> 30 minutes
+]
+
+
+async def allow_upload(redis, user_id: str, upload_size: int) -> bool:
+    """
+    Returns True if upload is allowed.
+    Returns False if user should try again later.
+    """
+
+    now = int(time.time())
+    day_ago = now - 86400
+
+    history_key = f"upload:history:{user_id}"
+    cooldown_key = f"upload:cooldown:{user_id}"
+
+
+    # Remove uploads older than 24 hours
+    await redis.zremrangebyscore(
+        history_key,
+        "-inf",
+        day_ago
+    )
+
+
+    # Check active cooldown
+    cooldown = await redis.ttl(cooldown_key)
+
+    if cooldown > 0:
+        return False
+
+
+    # Get uploads in last 24 hours
+    uploads = await redis.zrange(
+        history_key,
+        0,
+        -1
+    )
+
+
+    total = 0
+
+    for item in uploads:
+        size = int(item.split(":")[0])
+        total += size
+
+
+    projected = total + upload_size
+
+
+    # Check if crossing a new threshold
+    for threshold, cooldown_seconds in UPLOAD_THRESHOLDS:
+
+        if total < threshold <= projected:
+
+            if cooldown_seconds > 0:
+                await redis.setex(
+                    cooldown_key,
+                    cooldown_seconds,
+                    "1"
+                )
+
+            break
+
+
+    # Record upload
+    upload_id = str(uuid.uuid4())
+
+    await redis.zadd(
+        history_key,
+        {
+            f"{upload_size}:{upload_id}": now
+        }
+    )
+
+
+    # Keep Redis clean
+    await redis.expire(
+        history_key,
+        90000
+    )
+
+
     return True

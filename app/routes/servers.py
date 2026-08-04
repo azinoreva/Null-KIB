@@ -1,31 +1,37 @@
-# Note that this is not the main null server, this is a prototype of the null server.
-
-
-import os
 import json
-import asyncio
-import time
-from fastapi import APIRouter
-from pydantic import BaseModel, Field
-from app.utility._redis import get_redis_client
-from redis.asyncio import Redis
-
-
+from pathlib import Path
+from fastapi import APIRouter, HTTPException
 
 router = APIRouter(prefix="", tags=["servers"])
 
+SERVER_FILE = (
+    Path(__file__).resolve().parent.parent / "utility" / "servers.json"
+)
+
+
+def load_servers():
+    try:
+        with SERVER_FILE.open("r", encoding="utf-8") as f:
+            servers = json.load(f)
+
+        if not isinstance(servers, list):
+            raise ValueError("Server file must contain a list.")
+
+        return servers
+
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=500,
+            detail="Server configuration file not found."
+        )
+
+    except (json.JSONDecodeError, ValueError):
+        raise HTTPException(
+            status_code=500,
+            detail="Invalid server configuration."
+        )
+
+
 @router.get("/servers")
 async def get_servers():
-    """
-    Returns a list of available servers.
-    """
-    # For demonstration purposes, we return a static list of servers.
-    # In a real implementation, this could be dynamic based on server availability.
-    # Capabilities is a bitmask representing the server's capabilities. For example, 0 is plain, 1 is feature-rich, etc.
-    servers = [
-        {"id": "server1", "name": "Server 1", "url": "wss://server1.example.com", "status": "online", "capabilities": 0, "server_code": "."},
-        {"id": "server2", "name": "Server 2", "url": "wss://server2.example.com", "status": "online", "capabilities": 1, "server_code": "ns2"},
-        {"id": "server3", "name": "Server 3", "url": "wss://server3.example.com", "status": "offline", "capabilities": 0, "server_code": "ns3"},
-    ]
-    return {"servers": servers}
-
+    return {"servers": load_servers()}

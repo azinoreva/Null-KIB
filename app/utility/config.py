@@ -14,6 +14,10 @@ class Settings:
 	redis_url: str = os.getenv("REDIS_URL")
 	invitation_jws_key: str = os.getenv("INVITATION_JWS_KEY", "")
 	root_password: str = os.getenv("ROOT_PASSWORD", "")
-	
+	max_media_size: int = int(os.getenv("MAX_MEDIA_SIZE", str(1 * 1024 * 1024 * 1024)))  # Default to 1GB
+	hours_media_types: list[str] = os.getenv("HOURS_MEDIA_TYPES", "").split(",") # Types of media that have a 48-hour expiration, e.g., "image,video"
+	media_url: str = os.getenv("MEDIA_URL", "https://media.null.com")
+	server_name: str = os.getenv("SERVER_NAME", "Null-Official")
+	upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "")
 
 settings = Settings()
