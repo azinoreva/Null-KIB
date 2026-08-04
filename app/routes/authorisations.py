@@ -435,5 +435,3 @@ async def invitation_count(
     
     return InvitationsLeft(remaining=int(remaining_invite), next_reset=time_exp)
 
-
-@router.get()

@@ -66,8 +66,6 @@ def sign_payload(payload: dict)-> str:
     if not _signing_key:
         # rather than fail, then reconfigure it again globally
         _signing_key = ed25519.Ed25519PrivateKey.from_private_bytes(upload_key) if upload_key else None
-        if not _signing_key:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Upload signing key is not configured.")    
     signature = _signing_key.sign(json.dumps(payload).encode('utf-8'))
     return base64.urlsafe_b64encode(signature).decode('utf-8')
 @router.post("/send-media", response_model=MediaSendResponse)
@@ -90,6 +88,7 @@ async def invite_user(
     }
     signature = sign_payload(signed_doc)
     structure = f"{media_url}/{server_name}/upload/{signature}"
+
     return MediaSendResponse(signed_url=structure, expiration=signed_doc["expires"], file_id=signed_doc["file_id"], name=signed_doc["name"], size=signed_doc["size"])
 
 
@@ -108,4 +107,5 @@ async def receive_media(
     }
     signature = sign_payload(signed_doc)
     structure = f"{media_url}/{server_name}/download/{signature}"
+
     return MediaReceiveResponse(size=signed_doc["size"], expires=signed_doc["expires"], signed_url=structure)
