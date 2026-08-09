@@ -76,10 +76,11 @@ async def change_password(
         new_encrypted_token=new_token_data,
         message="Password successfully changed. New encrypted token generated."
     )
-
+class PushToken(BaseModel):
+    token: str = Field(..., description="Push notification token for the user")
 @router.post("/push-notification-token")
 async def set_push_notification_token(
-    token: str = Field(..., description="Push notification token for the user"),
+    token: PushToken,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
@@ -112,16 +113,16 @@ async def set_push_notification_token(
     if isinstance(current_tokens, list):
         # Prevent adding duplicate tokens to the list
         if token not in current_tokens:
-            current_tokens.append(token)
+            current_tokens.append(token.token)
     elif isinstance(current_tokens, str) and current_tokens:
         # If it was previously saved as a single string, convert it to a list
-        if current_tokens == token:
-            user_data["push_notification_token"] = [token]
+        if current_tokens == token.token:
+            user_data["push_notification_token"] = [token.token]
         else:
             user_data["push_notification_token"] = [current_tokens, token]
     else:
         # Initialize a new list if the field was missing or null
-        user_data["push_notification_token"] = [token]
+        user_data["push_notification_token"] = [token.token]
 
     # 4. Save the merged object back to the Redis hash
     await redis.hset("users", user_id, json.dumps(user_data))
@@ -131,7 +132,7 @@ async def set_push_notification_token(
         "message": "Push notification token updated successfully."
     }
 
-class NotificationType(Enum, str):
+class NotificationType( str, Enum):
     PING = "ping"
     MESSAGE = "message"
     SERVER_MESSAGE = "server_message"

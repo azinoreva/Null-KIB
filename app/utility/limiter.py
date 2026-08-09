@@ -132,7 +132,7 @@ async def exponential_backoff(redis, phone: str) -> bool:
         # 3. If blocking, we did not change anything – just raise and stop
         if block_until is not None:
             remaining = int(block_until - now) + 1
-            raise HTTPException(429, f"Too many requests, try again in {remaining} seconds")
+            raise HTTPException(429, f"Too many requests, try again in {round(remaining/60)} minutes")
 
         # 4. Prepare the transaction
         pipeline = redis.pipeline()

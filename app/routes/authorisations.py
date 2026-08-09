@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, status, Header, Depends
-from app.models.user import UserCreate, UserSignUp, UserAccount, RecoveryPolicy, SignIn, ForgotPassword, ForgotPasswordPhone, RecreateData
-from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, create_refresh_token, verify_refresh_token, contains_token
+from app.models.user import UserCreate, UserSignUp, UserAccount, RecoveryPolicy, SignIn, ForgotPassword,  RecreateData
+from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, create_refresh_token, verify_refresh_token
 from uuid import uuid4
 from pydantic import BaseModel, Field
 from app.utility._redis import get_redis_client
@@ -49,7 +49,7 @@ def normalize_phone_number(phone_number: str) -> str:
     if phone_number.startswith("+"):
         phone_number = phone_number[1:]  # Remove the '+' sign
     if phone_number.startswith("0"):
-        phone_number = phone_number[1:]  # Remove the leading '0'
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid phone number format. It should not start with '0'. Add country code")
     return phone_number
 class UserCreate(BaseModel):
     phone_number: str = Field(..., min_length=10, max_length=15)
@@ -79,7 +79,12 @@ async def create_new_user_preprocess(
     # Set the pin in Redis for 10 minutes
     await redis.set(f"otp_{phone_number}", pin, ex=600)  # 600 seconds = 10 minutes
 
-    return user
+    return {    
+        "phone_number": phone_number,
+        "otp_sent": True,
+        "message": "A pin has been sent to your phone number. It will expire in 10 minutes.",
+        "otp": pin  # For testing purposes, you might want to return the pin. Remove this in production.
+        }
 
 class UserCreatePostProcess(UserCreate):
     pin: str = Field(..., min_length=6, max_length=6)
@@ -109,8 +114,7 @@ async def create_new_user_postprocess(
     if stored_pin != user.pin:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Incorrect pin")
 
-    # Delete the pin from Redis
-    await redis.delete(f"otp_{phone_number}")
+    
 
     # Hash the password
     salt, password_hash = hash_password(user.password)
@@ -130,14 +134,14 @@ async def create_new_user_postprocess(
         schema_version=1,
         encrypted_blob=user.encrypted_blob  # This encrypted blob is the users encrypted password.
     )
-    json_doc = json.dumps(user.model_dump(UserAccount))
+    json_doc = json.dumps(user.model_dump())
     
     await redis.hset("users", user_id, json_doc)
     # add a map for phon_number to user_id
     await redis.hset(f"users_phones", phone_number, user_id)
 
     # Also encrypt this data for the user to store 
-    security_token_doc = await create_encrypted_token(password=user.password, details=user.model_dump(UserAccount))
+    security_token_doc = await create_encrypted_token(password=user.password, details=user.model_dump())
 
     return_doc = {
         "user_id": user_id,
@@ -146,7 +150,8 @@ async def create_new_user_postprocess(
         "invitation_count": 0,
         **security_token_doc
     }
-    
+    # Delete the pin from Redis
+    await redis.delete(f"otp_{phone_number}")
     return return_doc
 
 

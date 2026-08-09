@@ -20,7 +20,7 @@ class RecoveryPolicy(str, Enum):
     STANDARD = "standard"
     LOCKDOWN = "lockdown"
 # This information must sit in database.
-class UserAccount:
+class UserAccount(BaseModel):
     _id: str
     phone_number: Optional[str]
     recovery_type: RecoveryPolicy

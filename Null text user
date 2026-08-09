@@ -1,0 +1,42 @@
+## Start registration with phone number
+curl -X 'POST' \
+  'http://127.0.0.1:8000/api/auth/create-new-user-preprocess' \
+  -H 'accept: application/json' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "phone_number": "+2347049195903"
+}'
+
+{
+  "phone_number": "2347049195903",
+  "otp_sent": true,
+  "message": "A pin has been sent to your phone number. It will expire in 10 minutes.",
+  "otp": 756102
+}
+
+## Complete registration
+curl -X 'POST' \
+  'http://127.0.0.1:8000/api/auth/create-new-user-postprocess' \
+  -H 'accept: application/json' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "phone_number": "+2347049195903",
+  "pin": "756102",
+  "password": "Azino@123",
+  "encrypted_blob": "#Azino@123#"
+}'
+
+
+{
+  "user_id": "44a441e1-7490-4102-8d20-c910c876b793",
+  "salt_version": "v1",
+  "security_token": "v1:5c02634b0a6e3d19:eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwidHlwIjoiSldFIn0..0P5WjLBRp7Ue2awU.S6BYo2s-Q5wC2r3XCK45Ostj8RUNhJfErNp_K5LhANPXsxMOyXjR6NVTFjZkJHeO7ZdpQOgSTw7qNK5dYxFNZgwy8XpIxriJq4YfQ1PfB3qA5Y046LdClta8KQv-zNpsc2ytGwNHFHDz-tkhApUTDYnH-aYyXFvkuiki78MgDRWsPfu31NCFopvG4mMcVErvbX_7CFLdr7zj7Qh5_YFK9ttrldTO-Sr0rmmUgq7EGF9sHdgnTEfrQhvTvs9UTT9XcFjhVIptxxf3TGJA2lpzjIzG8oEsYQsDdFB0y-BInZAPDRggfKY6WkpGYNJhYfJX-2uZaQFOvpxaK0uchrEk0D3ejFuLmPjaUlID-QvXqrFoh5XeSJ5pdSZssLKcbTLd33yevz-XMbzSkBPWFShZr3v2cFNWrY6YSYPm8_wRKoM7hFuBXFH8WK2RQzYvhHPnJt4-Wi1KKHxIR4mTFH9Is0UGlSO9kxix33QhODTToH7JsY8.wKFS-PIThADzTJLJsjr_jA",
+  "schema_version": 1,
+  "recovery_type": "standard",
+  "invitation_count": 0
+}
+
+
+
+
+

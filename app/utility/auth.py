@@ -144,10 +144,6 @@ def _derive_encryption_key(password: str, salt: str, salt_version: str = "v1") -
 		salt: The salt value
 		salt_version: The version of salt algorithm to use (default: "v1")
 	"""
-	# Validate password length
-	if len(password) > 15:
-		raise ValueError("Password must be max 15 characters")
-	
 	# Combine password, salt, and version, then hash
 	combined = f"{password}:{salt}:{salt_version}".encode("utf-8")
 	key_bytes = hashlib.sha256(combined).digest()
@@ -165,8 +161,6 @@ async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]
 	Returns:
 		dict with 'token' (format: v1:salt:jwe_token), 'user_id', and 'salt' keys
 	"""
-	if len(password) > 15:
-		raise ValueError("Password must be max 15 characters")
 	
 	# Create versioned salt
 	salt_version = "v1"

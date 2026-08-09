@@ -68,6 +68,8 @@ def sign_payload(payload: dict)-> str:
         _signing_key = ed25519.Ed25519PrivateKey.from_private_bytes(upload_key) if upload_key else None
     signature = _signing_key.sign(json.dumps(payload).encode('utf-8'))
     return base64.urlsafe_b64encode(signature).decode('utf-8')
+
+
 @router.post("/send-media", response_model=MediaSendResponse)
 async def invite_user(
     media: MediaSend,
