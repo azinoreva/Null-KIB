@@ -44,6 +44,7 @@ async def emit_message(
         messageId=str(message.messageId),
         logicalId=str(uuid.uuid4()),
         messageType=message.messageType,
+        conversationId=message.conversationId,
         message=message.message,
         messageOrder=message.messageOrder,
         nonce=message.nonce,
