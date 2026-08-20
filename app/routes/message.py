@@ -1,9 +1,9 @@
 # app/routers/messages.py
-import json
 import uuid
 from time import time
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from fastapi.responses import StreamingResponse
 from starlette.status import HTTP_403_FORBIDDEN
 from redis.asyncio import Redis
@@ -17,11 +17,20 @@ protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
 server_id = os.environ.get("SERVER_ID", "1")
 router = APIRouter(prefix="", tags=["messages"])
 
-MESSAGE_TTL_SECONDS = 60 * 60 * 24  # how long a message is kept in Redis for replay/lookup
+STREAM_MAXLEN = 1000
+DB_MESSAGE_TTL_SECONDS = 60 * 60 * 24 * 7  # how long an unpulled message survives in the "db"
 
 
-def channel_for(user_id: str) -> str:
-    return f"messages:{user_id}"
+def stream_key(user_id: str) -> str:
+    return f"stream:messages:{user_id}"
+
+
+def db_index_key(user_id: str) -> str:
+    return f"db:messages:index:{user_id}"
+
+
+def db_message_key(user_id: str, message_id: str) -> str:
+    return f"db:messages:{user_id}:{message_id}"
 
 
 @router.post("/message", response_model=MessageEmit)
@@ -31,12 +40,11 @@ async def emit_message(
     redis: Redis = Depends(get_redis_client),
 ):
     emit = MessageEmit(
-        recipient_id=message.recipient_id,
-        messageId=message.messageId,
+        recipient_ids=message.recipient_ids,
+        messageId=str(message.messageId),
         logicalId=str(uuid.uuid4()),
         messageType=message.messageType,
         message=message.message,
-        userName=message.userName,
         messageOrder=message.messageOrder,
         nonce=message.nonce,
         timestamp=time(),
@@ -47,56 +55,57 @@ async def emit_message(
 
     payload = emit.model_dump_json()
 
-    # Temporary storage, keyed by recipient + messageId, so it can be looked up / replayed
-    await redis.set(
-        f"message:{message.recipient_id}:{message.messageId}",
-        payload,
-        ex=MESSAGE_TTL_SECONDS,
-    )
+    pipe = redis.pipeline()
+    for recipient in message.recipient_ids:
+        # 1. Real-time transport — for anyone currently subscribed via SSE
+        pipe.xadd(
+            stream_key(recipient.userId),
+            {"payload": payload},
+            maxlen=STREAM_MAXLEN,
+            approximate=True,
+        )
+        # 2. Durable "db" copy — for pull/ack, independent of streams
+        pipe.set(db_message_key(recipient.userId, emit.messageId), payload, ex=DB_MESSAGE_TTL_SECONDS)
+        pipe.sadd(db_index_key(recipient.userId), emit.messageId)
+    await pipe.execute()
 
-    # Publish to that recipient's channel only
-    sent = await redis.publish(channel_for(message.recipient_id), payload)
-
-    if sent >= 1:
-        return emit
-    else:
-        # No active subscribers — message is still saved in Redis above, so this
-        # isn't necessarily an error, just "nobody was listening right now".
-        return emit
+    return emit
 
 
-@router.get("/subscribe/{user_id}")
+@router.get("/subscribe")
 async def subscribe(
-    user_id: str,
     request: Request,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
 ):
-    # Only let a user subscribe to their own channel
-    if user["sub"] != user_id:
-        raise HTTPException(status_code=HTTP_403_FORBIDDEN, detail="Not authorized for this channel")
-
-    pubsub = redis.pubsub()
-    await pubsub.subscribe(channel_for(user_id))
+    user_id = user["sub"]
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    key = stream_key(user_id)
+    last_id = last_event_id or "$"  # "$" = only new messages; a resumed client passes its last id instead
 
     async def event_generator():
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
+        current_id = last_id
+        while True:
+            if await request.is_disconnected():
+                break
 
-                message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=15.0)
-                if message is not None:
-                    data = message["data"]
-                    if isinstance(data, bytes):
-                        data = data.decode("utf-8")
-                    yield f"event: message\ndata: {data}\n\n"
-                else:
-                    # keep the connection alive through proxies/load balancers
-                    yield ": keepalive\n\n"
-        finally:
-            await pubsub.unsubscribe(channel_for(user_id))
-            await pubsub.close()
+            result = await redis.xread({key: current_id}, block=15000, count=50)
+
+            if not result:
+                yield ": keepalive\n\n"
+                continue
+
+            for _, entries in result:
+                for entry_id, fields in entries:
+                    current_id = entry_id
+                    payload = fields.get("payload") or fields.get(b"payload")
+                    if isinstance(payload, bytes):
+                        payload = payload.decode("utf-8")
+                    if isinstance(entry_id, bytes):
+                        entry_id = entry_id.decode("utf-8")
+                    yield f"id: {entry_id}\nevent: message\ndata: {payload}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -104,6 +113,56 @@ async def subscribe(
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",  # disables nginx buffering for SSE
+            "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.get("/messages")
+async def pull_messages(
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """
+    Reads from the Redis "db" (SET/index), not from the stream.
+    Returns everything currently stored for this user.
+    """
+    user_id = user["sub"]
+    message_ids = await redis.smembers(db_index_key(user_id))
+    if not message_ids:
+        return []
+
+    message_ids = [mid.decode() if isinstance(mid, bytes) else mid for mid in message_ids]
+    keys = [db_message_key(user_id, mid) for mid in message_ids]
+    payloads = await redis.mget(keys)
+
+    results = []
+    for mid, payload in zip(message_ids, payloads):
+        if payload is None:
+            continue  # entry expired (TTL) but the id lingered in the index — skip it
+        results.append(MessageEmit.model_validate_json(payload))
+    return results
+
+
+@router.post("/messages/ack")
+async def ack_messages(
+    message_ids: list[str],
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """
+    Client calls this after it has durably saved messages from GET /messages.
+    Deletes exactly those message_ids from the db (both the content keys and the index).
+    """
+    if not message_ids:
+        return {"deleted": 0}
+
+    user_id = user["sub"]
+    pipe = redis.pipeline()
+    for mid in message_ids:
+        pipe.delete(db_message_key(user_id, mid))
+    pipe.srem(db_index_key(user_id), *message_ids)
+    results = await pipe.execute()
+
+    deleted_count = sum(1 for r in results[:-1] if r)  # count of DEL calls that actually removed something
+    return {"deleted": deleted_count}

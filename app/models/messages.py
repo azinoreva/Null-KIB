@@ -56,23 +56,14 @@ class MessageType(IntEnum):
 
 
 # Note that metadata can be used to expand this. But this is version 1
-
-class Message(BaseModel):
-    recipient_id: str
-    messageId: int
-    messageType: MessageType
-    message: str
+class Recipients(BaseModel):
+    userId: str
     userName: Optional[str]
-    messageOrder: Optional[int]
-    nonce: str
-    senderSequence:int
-
-
-
 
 
 class MessageEmit(BaseModel):
-    recipient_id: str
+    sender_id: str
+    conversation_id: str
     messageId: str
     logicalId: str
     messageType: MessageType
@@ -84,3 +75,17 @@ class MessageEmit(BaseModel):
     protocolVersion: int
     serverId: int
     senderSequence:int
+
+
+# app/models/messages.py — only the two changed classes shown, rest unchanged
+
+class Message(BaseModel):
+    recipient_ids: list[Recipients]
+    messageId: str
+    conversationId:str
+    messageType: MessageType
+    message: str
+    messageOrder: Optional[int] = None
+    nonce: str
+    senderSequence: int
+
