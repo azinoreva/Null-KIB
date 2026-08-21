@@ -83,58 +83,6 @@ async def require_jwe_auth(request: Request,
 
 
 
-
-async def require_jwe_auth_ws(websocket: WebSocket) -> dict[str, Any]:
-	
-	token = websocket.query_params.get("token")
-	if not token or not token.strip():
-		logger.warning("WebSocket auth failed: missing token from %s", websocket.client)
-		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing token")
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Missing token query parameter",
-		)
-	token = token.strip()
-	secret = _get_jws_secret()
-	
-	try:
-		payload = jwt.decode(token, secret, algorithms=["HS256"])
-	except jwt.ExpiredSignatureError:
-		logger.warning("WebSocket auth failed: token expired for client %s", websocket.client)
-		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token expired")
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Token expired",
-		)
-	except jwt.InvalidTokenError as e:
-		logger.warning("WebSocket auth failed: invalid token from %s (%s)", websocket.client, e)
-		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid token")
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Invalid token",
-		)
-
-	if not payload.get("sub"):
-		logger.warning("WebSocket auth failed: token missing sub claim from %s", websocket.client)
-		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token subject missing")
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Token subject missing",
-		)
-	
-    # Reject refresh tokens here explicitly -- create_refresh_token sets
-
-	if payload.get("type") == "refresh_token":
-		logger.warning("WebSocket auth failed: refresh token used from %s", websocket.client)
-		await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Refresh tokens not accepted")
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Refresh tokens cannot be used for WebSocket auth",
-		)
-	
-	return payload
-
-
 def _derive_encryption_key(password: str, salt: str, salt_version: str = "v1") -> jwk.JWK:
 	"""
 	Derive JWE key from password and salt.

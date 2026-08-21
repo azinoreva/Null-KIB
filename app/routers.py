@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 from app.routes.chat_settings import router as chat_settings_router
-from app.routes.chat import router as chat_router
+from app.routes.updates import router as chat_router
 from app.routes.authorisations import router as auth_router
 from app.routes.websocket import router as websocket_router
 from app.routes.servers import router as servers_router

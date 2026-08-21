@@ -82,6 +82,7 @@ class MessageEmit(BaseModel):
 class Message(BaseModel):
     recipient_ids: list[Recipients]
     messageId: str
+    logicalId: str
     conversationId:str
     messageType: MessageType
     message: str

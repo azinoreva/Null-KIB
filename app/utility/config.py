@@ -13,13 +13,14 @@ class Settings:
 	jwe_issuer: str = os.getenv("JWE_ISSUER", "Null-Backend")
 	jwe_exp_minutes: int = int(os.getenv("JWE_EXP_MINUTES", "60"))
 	password_salt: str = os.getenv("PASSWORD_SALT", "")
-	paystack_secret_key: str = os.getenv("PAYSTACK_SECRET_KEY", "")
 	redis_url: str = os.getenv("REDIS_URL")
 	invitation_jws_key: str = os.getenv("INVITATION_JWS_KEY", "")
 	root_password: str = os.getenv("ROOT_PASSWORD", "")
 	max_media_size: int = int(os.getenv("MAX_MEDIA_SIZE", str(1 * 1024 * 1024 * 1024)))  # Default to 1GB
 	media_url: str = os.getenv("MEDIA_URL", "https://media.null.com")
 	server_name: str = os.getenv("SERVER_NAME", "Null-Official")
-	upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "")
+	upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "") 
+
+	signing_key: str = os.getenv("SIGNING_KEY", "")
 	hours_media_types: list[str] = field(default_factory=get_hours_media_types)
 settings = Settings()

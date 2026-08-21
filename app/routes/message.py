@@ -1,5 +1,5 @@
 # app/routers/messages.py
-import uuid
+import uuid, os, asyncio
 from time import time
 from typing import Optional
 
@@ -7,11 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Header
 from fastapi.responses import StreamingResponse
 from starlette.status import HTTP_403_FORBIDDEN
 from redis.asyncio import Redis
-import os
 
 from app.models.messages import Message, MessageEmit
 from app.utility.auth import require_jwe_auth
 from app.utility._redis import get_redis_client
+
+PRESENCE_TTL_SECONDS = int(os.environ.get("PRESENCE_TTL_SECONDS", "20"))
+SSE_BLOCK_MS = 15000  # how long each XREAD blocks waiting for new stream entries
 
 protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
 server_id = os.environ.get("SERVER_ID", "1")
@@ -33,22 +35,23 @@ def db_message_key(user_id: str, message_id: str) -> str:
     return f"db:messages:{user_id}:{message_id}"
 
 
-@router.post("/message", response_model=MessageEmit)
+@router.post("/message", response_model=dict)
 async def emit_message(
     message: Message,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
 ):
+    timestamp = int(time.time())
     emit = MessageEmit(
         recipient_ids=message.recipient_ids,
         messageId=str(message.messageId),
-        logicalId=str(uuid.uuid4()),
+        logicalId=str(message.logicalId),
         messageType=message.messageType,
         conversationId=message.conversationId,
         message=message.message,
         messageOrder=message.messageOrder,
         nonce=message.nonce,
-        timestamp=time(),
+        timestamp=timestamp,
         protocolVersion=protocol_version,
         serverId=server_id,
         senderSequence=message.senderSequence,
@@ -70,7 +73,49 @@ async def emit_message(
         pipe.sadd(db_index_key(recipient.userId), emit.messageId)
     await pipe.execute()
 
-    return emit
+    return {"message_sent": timestamp }
+
+
+
+def presence_key(user_id: str) -> str:
+    return f"online:{user_id}"
+
+
+
+ONLINE_ZSET = "online:users"
+
+
+async def is_currently_online(redis: Redis, user_id: str, now: float) -> bool:
+    score = await redis.zscore(ONLINE_ZSET, user_id)
+    return score is not None and score > now
+
+
+async def try_acquire_connection(redis: Redis, user_id: str) -> bool:
+    """
+    Returns True if this connection now owns the single slot for user_id.
+    Returns False if another live connection already holds it.
+    A stale entry left behind by a crashed connection (score already in
+    the past) is treated as free and gets taken over automatically.
+    """
+    now = time()
+    if await is_currently_online(redis, user_id, now):
+        return False
+    await redis.zadd(ONLINE_ZSET, {user_id: now + PRESENCE_TTL_SECONDS})
+    return True
+
+
+async def refresh_connection(redis: Redis, user_id: str):
+    await redis.zadd(ONLINE_ZSET, {user_id: time() + PRESENCE_TTL_SECONDS})
+
+
+async def release_connection(redis: Redis, user_id: str):
+    await redis.zrem(ONLINE_ZSET, user_id)
+
+
+async def online_count(redis: Redis) -> int:
+    now = time()
+    await redis.zremrangebyscore(ONLINE_ZSET, 0, now)  # prune anything expired
+    return await redis.zcard(ONLINE_ZSET)
 
 
 @router.get("/subscribe")
@@ -83,30 +128,38 @@ async def subscribe(
     user_id = user["sub"]
     if not user_id:
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+    if not await try_acquire_connection(redis, user_id):
+        raise HTTPException(status_code=409, detail="Already connected elsewhere")
+
     key = stream_key(user_id)
-    last_id = last_event_id or "$"  # "$" = only new messages; a resumed client passes its last id instead
+    last_id = last_event_id or "$"
 
     async def event_generator():
         current_id = last_id
-        while True:
-            if await request.is_disconnected():
-                break
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
 
-            result = await redis.xread({key: current_id}, block=15000, count=50)
+                result = await redis.xread({key: current_id}, block=SSE_BLOCK_MS, count=50)
+                await refresh_connection(redis, user_id)
 
-            if not result:
-                yield ": keepalive\n\n"
-                continue
+                if not result:
+                    yield ": keepalive\n\n"
+                    continue
 
-            for _, entries in result:
-                for entry_id, fields in entries:
-                    current_id = entry_id
-                    payload = fields.get("payload") or fields.get(b"payload")
-                    if isinstance(payload, bytes):
-                        payload = payload.decode("utf-8")
-                    if isinstance(entry_id, bytes):
-                        entry_id = entry_id.decode("utf-8")
-                    yield f"id: {entry_id}\nevent: message\ndata: {payload}\n\n"
+                for _, entries in result:
+                    for entry_id, fields in entries:
+                        current_id = entry_id
+                        payload = fields.get("payload") or fields.get(b"payload")
+                        if isinstance(payload, bytes):
+                            payload = payload.decode("utf-8")
+                        if isinstance(entry_id, bytes):
+                            entry_id = entry_id.decode("utf-8")
+                        yield f"id: {entry_id}\nevent: message\ndata: {payload}\n\n"
+        finally:
+            await release_connection(redis, user_id)
 
     return StreamingResponse(
         event_generator(),
@@ -118,6 +171,20 @@ async def subscribe(
         },
     )
 
+
+
+@router.post("/presence")
+async def presence_check(
+    user_ids: list[str],
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    if not user_ids:
+        return {}
+
+    now = time()
+    scores = await redis.zmscore(ONLINE_ZSET, user_ids)
+    return {uid: (score is not None and score > now) for uid, score in zip(user_ids, scores)}
 
 @router.get("/messages")
 async def pull_messages(
