@@ -1,33 +1,27 @@
-import json
-from pathlib import Path
-from fastapi import APIRouter, HTTPException
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
-import secrets
 import time
+from pathlib import Path
 from typing import Annotated
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
 )
-from app.utility._redis import get_redis_client
-from redis.asyncio import Redis
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
+
 from app.utility.auth import require_jwe_auth
 from app.utility.config import settings
+
 router = APIRouter(prefix="", tags=["servers"])
 
 SERVER_FILE = (
     Path(__file__).resolve().parent.parent / "utility" / "servers.json"
 )
-# Use a DB to populate this later on. 
+# Use a DB to populate this later on.
 
 
 def load_servers():
@@ -208,11 +202,14 @@ class AuthoritySigner:
 # ============================================================
 
 def get_authority_signer() -> AuthoritySigner:
-    return settings.signing_key
+    signer = settings.signing_key
 
-    raise RuntimeError(
-        "AuthoritySigner dependency has not been configured"
-    )
+    if signer is None:
+        raise RuntimeError(
+            "AuthoritySigner dependency has not been configured"
+        )
+
+    return signer
 
 
 Signer = Annotated[
@@ -321,8 +318,7 @@ async def authorize_credential_issue(
 async def issue_user_credential(
     request: IssueCredentialRequest,
     signer: Signer,
-    user: dict=Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client)
+    user: dict = Depends(require_jwe_auth),
 ):
     """
     Issue a credential binding:
@@ -352,10 +348,9 @@ async def issue_user_credential(
     # --------------------------------------------------------
 
     await authorize_credential_issue(
-        user_id = user['sub'],
+        user_id=user["sub"],
         server_id=request.server_id,
     )
-    
 
     # --------------------------------------------------------
     # Issue timestamps
@@ -384,7 +379,7 @@ async def issue_user_credential(
         request=request,
         issued_at=now,
         expires_at=expires_at,
-        user_id = user['sub']
+        user_id=user["sub"],
     )
 
     payload_bytes = canonical_json(
@@ -408,6 +403,11 @@ async def issue_user_credential(
         credential=credential
     )
 
+
+# ============================================================
+# List servers
+# ============================================================
+
 @router.get("/servers")
-async def get_servers():
+async def get_servers(user: dict = Depends(require_jwe_auth)):
     return {"servers": load_servers()}
