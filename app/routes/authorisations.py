@@ -35,14 +35,21 @@ def hash_password(password: str) -> tuple[str, str]:
 def verify_password(input_password: str, saved_salt: str, saved_hash: str) -> bool:
     """Re-hashes the input password with the saved salt to verify it."""
 
-    # Hash the input attempt using the exact same salt and parameters
+    # 1. Decode the Base64 salt back into bytes for hashlib.scrypt
+    salt_bytes = base64.b64decode(saved_salt)
+
+    # 2. Hash the input attempt using the raw bytes salt
     new_hash = hashlib.scrypt(
         input_password.encode('utf-8'),
-        salt=saved_salt,
+        salt=salt_bytes,
         n=16384, r=8, p=1
     )
-    # Use hmac.compare_digest to prevent timing attacks
-    return secrets.compare_digest(new_hash, saved_hash)
+
+    # 3. Encode new_hash to Base64 to match saved_hash format safely
+    new_hash_b64 = base64.b64encode(new_hash).decode('utf-8')
+
+    # 4. Use secrets.compare_digest on two string objects to prevent timing attacks
+    return secrets.compare_digest(new_hash_b64, saved_hash)
 
 def normalize_phone_number(phone_number: str) -> str:
     #i need it in the format of 2341234567890
@@ -66,7 +73,7 @@ async def create_new_user_preprocess(
     phone_number = normalize_phone_number(user.phone_number)
 
     # check if this phone number already exists in the redis members set
-    if await redis.hexists("users_phones", phone_number):
+    if await redis.hexists("phone_numbers", phone_number):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Not allowed")
     # Lets do exponential backoff for this using redis so the user does not waste our sms.
     check_phone_block = await exponential_backoff(redis, phone_number)
@@ -138,7 +145,7 @@ async def create_new_user_postprocess(
     
     await redis.hset("users", user_id, json_doc)
     # add a map for phon_number to user_id
-    await redis.hset(f"users_phones", phone_number, user_id)
+    await redis.hset(f"phone_numbers", phone_number, user_id)
 
     # Also encrypt this data for the user to store 
     security_token_doc = await create_encrypted_token(password=user.password, details=user.model_dump())
@@ -252,7 +259,7 @@ async def create_user(
     if len(user_id) > 36 or len(user_id) < 32:  # UUIDs are 36 characters long or 32 without dashes
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid user ID in token")
     
-    password_hash, salt = hash_password(password=payload.password)
+    salt, password_hash = hash_password(password=payload.password)
     user = UserAccount(
             _id=user_id,
             password=password_hash,
@@ -317,12 +324,16 @@ async def sign_in(
     # A user may not have user_id but have phone number
     
     # Check the user_id in Redis or phone number
+    user_phone = normalize_phone_number(user.phone_number)
     if user.user_id:
         raw_doc = await redis.hget("users", user.user_id)
         user_id = user.user_id
     elif user.phone_number:
-        user_id = await redis.hget("phone_numbers", user.phone_number)
-        raw_doc = await redis.hget("users", user_id)
+        try:
+            user_id = await redis.hget("phone_numbers", user_phone)
+            raw_doc = await redis.hget("users", user_id)
+        except:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
         
     if not raw_doc and not user.encrypted_document_blob:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
@@ -332,7 +343,7 @@ async def sign_in(
         user_doc = json.loads(raw_doc)
 
     # Now confirm if the user is legit using password and hash
-    if not verify_password(user.password, user_doc["password"], user_doc["salt"]):
+    if not verify_password(user.password,  user_doc["salt"], user_doc["password"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     # Give the user access
@@ -371,7 +382,7 @@ async def sign_in_exchange(
         if not await exponential_backoff(redis, phone_number):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Too many requests")
         
-        if await redis.hexists("users_phones", phone_number):
+        if await redis.hexists("phone_numbers", phone_number):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="if this phone number is registered, an sms will be sent to you")
         # Make otp and send it
         otp = random.randint(100000, 999999)
@@ -433,10 +444,14 @@ async def invitation_count(
     redis: Redis = Depends(get_redis_client)
     ):
     inviter_user_id = user.get("sub")
-    remaining_doc = await redis.hget("users", inviter_user_id)
-    remaining_invite = json.loads(remaining_doc).get("invitation_count")
+    remaining_doc = json.loads(await redis.hget("users", inviter_user_id))
+    remaining_invite = remaining_doc.get("invitation_count")
     complete = remaining_doc.get("last_invitation_reset")
-    time_exp = int(complete)
+    # If complete is none then set it as 24 hours from now
+    if complete is None:
+        time_exp = int(time.time()) + 24*60*60
+    else:
+        time_exp = int(complete)
     
     return InvitationsLeft(remaining=int(remaining_invite), next_reset=time_exp)
 

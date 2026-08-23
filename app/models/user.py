@@ -54,11 +54,11 @@ class UserAccount(BaseModel):
 
 
 class SignIn(BaseModel):
-    phone_number: Optional[str]
+    phone_number: Optional[str] = Field(None, description="The phone number of the user")
     password: str
-    user_id: Optional[str]
-    encrypted_document_blob: Optional[str]  # This is not the password. This is for when the user is not known by the server. But thier blob exist. Lets say the server gets wiped this is recovery
-    salt_version: Optional[str] # This is in case the salt changes in the future
+    user_id: Optional[str] = Field(None, description="The user id of the user")
+    encrypted_document_blob: Optional[str]  = Field(None, description ="This is not the password. This is for when the user is not known by the server. But thier blob exist. Lets say the server gets wiped this is recovery")
+    salt_version: Optional[str] = Field(None, description = "This is in case the salt changes in the future")
 
 
 class RecreateData(BaseModel):

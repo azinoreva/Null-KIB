@@ -53,6 +53,7 @@ class MessageType(IntEnum):
     call_end = 34        # Summarizes call duration
     webrtc_signal = 35   # Relays WebRTC SDP/ICE candidates for peer-to-peer audio/video
     annotation = 36
+    updates = 37        # "User status updates"
 
 
 # Note that metadata can be used to expand this. But this is version 1
