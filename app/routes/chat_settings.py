@@ -45,14 +45,19 @@ async def change_password(
         )
     # Check the user_id in the redis hash to ensure the user exists and is authenticated
     user_id = user.get("sub")
-    user = await redis.hget("users", user_id)
-    if not user:
+    _user = await redis.hget("users", user_id)
+    if not _user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found"
         )
-    user = json.loads(user)
-    verified = await verify_password(request.current_password, user.get("salt"), user.get("password_hash"))
+    _user_ = json.loads(_user)
+    if not _user_.get("salt") or not _user_.get("password_hash"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not authenticated"
+        )
+    verified = await verify_password(request.current_password, _user_.get("salt"), _user_.get("password_hash"))
     if not verified:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -62,15 +67,15 @@ async def change_password(
     # Step 1: Update the password in Redis
     new_password_hash, new_salt = await hash_password(request.new_password)
     # edit user
-    user["password_hash"] = new_password_hash
-    user["salt"] = new_salt
+    _user_["password_hash"] = new_password_hash
+    _user_["salt"] = new_salt
     # save the encrypted blob
-    user["encrypted_blob"] = request.encrypted_blob
+    _user_["encrypted_blob"] = request.encrypted_blob
 
-    await redis.hset("users", user_id, json.dumps(user))
+    await redis.hset("users", user_id, json.dumps(_user_))
     
     # Step 2: Generate a new encrypted token
-    new_token_data = await create_encrypted_token(request.new_password, user)
+    new_token_data = await create_encrypted_token(request.new_password, _user_)
     return PasswordChangeResponse(
         status="password_changed",
         new_encrypted_token=new_token_data,

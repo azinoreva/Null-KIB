@@ -1,72 +1,273 @@
 import os
 import json
-import asyncio
-import time
-from typing import Optional, List
 from uuid import uuid4
-from app.utility.auth import require_jwe_auth
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, HTTPException, status
-from pydantic import BaseModel, Field
-from app.utility._redis import get_redis_client
-from redis.asyncio import Redis
-from enum import Enum
 
+from fastapi import APIRouter, Depends, HTTPException, status
+from redis.asyncio import Redis
+
+from app.utility.auth import require_jwe_auth
+from app.utility._redis import get_redis_client
+from app.models.updates import (
+    updatesModel,
+    RequestUpdates,
+    MarkUpdateRead,
+    CommentResponse,
+    AllComments,
+    Comment,
+    UpdatesResponse,
+    UpdateProgress,
+)
 
 router = APIRouter(prefix="", tags=["messages"])
 
+# Default to 7 days if the env var isn't set, instead of crashing on import.
+expiration = int(os.getenv("UPDATE_EXPIRATION", str(60 * 60 * 24 * 7)))
 
-@router.post("/updates")
+# How long a comment "extends" a post's life for, and the redis key prefixes
+# used throughout this module.
+UPDATE_KEY = "update:{update_id}"
+CATEGORY_KEY = "updates:{category}"
+HASHTAG_KEY = "updates:hashtag:{hashtag}"
+USER_KEY = "updates:user:{user_id}"
+COMMENTS_KEY = "comments:{update_id}"
+COMMENT_KEY = "comment:{comment_id}"
+PROGRESS_KEY = "progress:{update_id}"
+VIEWED_KEY = "viewed:{update_id}:{user_id}"
+
+
+@router.post("/updates", response_model=UpdatesResponse)
 async def write_user_updates(
     updates: updatesModel,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client)
+    redis: Redis = Depends(get_redis_client),
 ):
     """
     Write user updates to the server for later retrieval.
-    This can be used for things like status messages, profile changes, etc.
     """
     user_id = user.get("sub")
-    
-    # Store the updates in Redis with a 24-hour expiration
-    # Check the current number of updates the user has updated first then add a new one
-    n = 0
-    while await redis.get(f"user_updates:{user_id}_n{n}"):
-        n += 1
+    update_id = str(uuid4())
+    data = updates.dict()
 
-    await redis.set(f"user_updates:{user_id}_n{n}", json.dumps(updates.new_encrypted_payload), ex=86400)
-    
-    return {
-        "status": "updates_saved",
-        "user_id": user_id
-    }
+    # Save the update body.
+    await redis.set(UPDATE_KEY.format(update_id=update_id), json.dumps(data), ex=expiration)
 
-class Status(BaseModel):
-    user_ids: List[str] = Field(..., max_length=15, description="The user IDs to retrieve updates for")
+    # Index it under its category.
+    await redis.rpush(CATEGORY_KEY.format(category=data["category"]), update_id)
+
+    # Index it under its hashtag.
+    await redis.rpush(HASHTAG_KEY.format(hashtag=data["hashtag"]), update_id)
+
+    # Track it against the author so it can be looked up by user id.
+    await redis.sadd(USER_KEY.format(user_id=user_id), update_id)
+
+    # Seed a progress counter so /check_update_progress always has something to read.
+    await redis.hset(
+        PROGRESS_KEY.format(update_id=update_id),
+        mapping={"views": 0, "likes": 0, "follows": 0, "dislikes": 0},
+    )
+    await redis.expire(PROGRESS_KEY.format(update_id=update_id), expiration)
+
+    return UpdatesResponse(
+        update_id=update_id,
+        user_id=user_id,
+        nickname=data["nickname"],
+        text=data["text"],
+        expires=expiration,
+        media=data["media"] if data["media"] else None,
+    )
 
 
-class StatusUpdatesResponse(BaseModel):
-    user_id: str
-    updates: List[updatesModel] = Field(..., max_length=10000, description="The updates for the user")
-
-@router.get("/updates")
-async def get_user_updates(
-    status: Status,
+@router.post("/get_updates")
+async def get_updates(
+    request: RequestUpdates,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client)
+    redis: Redis = Depends(get_redis_client),
+):
+    updates = []
+    before = request.before if request.before else 0
+    limit = request.limit if request.limit else 20
+    # lrange's second arg is an absolute stop index, not a page size, so
+    # convert (before, limit) into (start, stop).
+    stop = before + limit - 1
+
+    async def _fetch(update_ids):
+        results = []
+        for update_id in update_ids:
+            raw = await redis.get(UPDATE_KEY.format(update_id=update_id))
+            if raw is None:
+                # The update expired/was deleted but the index still points to it.
+                continue
+            doc = json.loads(raw)
+            doc["update_id"] = update_id
+            results.append(doc)
+        return results
+
+    if request.category:
+        ids = await redis.lrange(CATEGORY_KEY.format(category=request.category), before, stop)
+        updates.extend(await _fetch(ids))
+
+    elif request.hashtags:
+        for hashtag in request.hashtags:
+            ids = await redis.lrange(HASHTAG_KEY.format(hashtag=hashtag), before, stop)
+            updates.extend(await _fetch(ids))
+
+    elif request.user_ids:
+        for user_id in request.user_ids:
+            # Author updates are stored in a set, not a list, so no lrange pagination here.
+            ids = await redis.smembers(USER_KEY.format(user_id=user_id))
+            ids = list(ids)[before : before + limit]
+            updates.extend(await _fetch(ids))
+
+    return updates
+
+
+@router.post("/comment_to_post", response_model=CommentResponse)
+async def comment_to_post(
+    comment: Comment,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
 ):
     """
-    Retrieve other_users updates from the server.
+    Add a top-level comment to an update. Extends the update's (and its
+    comment list's) expiration so active threads don't die off.
     """
+    user_id = user.get("sub")
 
-    updates = []
-    for user_id in status.user_ids:
-        n = 0
-        while await redis.get(f"user_updates:{user_id}_n{n}"):
-            updates.append(json.loads(await redis.get(f"user_updates:{user_id}_n{n}")))
-            n += 1
+    if not await redis.exists(UPDATE_KEY.format(update_id=comment.update_id)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
 
-    return {
-        "status": "updates_retrieved",
-        "updates": updates
-    }
+    comment_id = str(uuid4())
+    response = CommentResponse(
+        update_id=comment.update_id,
+        comment_id=comment_id,
+        user_id=user_id,
+        nickname=comment.nickname,
+        text=comment.text,
+    )
 
+    await redis.set(COMMENT_KEY.format(comment_id=comment_id), response.json(), ex=expiration)
+    await redis.rpush(COMMENTS_KEY.format(update_id=comment.update_id), comment_id)
+    await redis.expire(COMMENTS_KEY.format(update_id=comment.update_id), expiration)
+
+    # Extend the parent update's life since it's still getting engagement.
+    await redis.expire(UPDATE_KEY.format(update_id=comment.update_id), expiration)
+    await redis.expire(PROGRESS_KEY.format(update_id=comment.update_id), expiration)
+
+    return response
+
+
+@router.post("/comment_to_comment", response_model=CommentResponse)
+async def comment_to_comment(
+    comment: Comment,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """
+    Reply to an existing comment. Requires reply_to (the parent comment id).
+    Behaves the same as comment_to_post otherwise, including extending TTLs.
+    """
+    if not comment.reply_to:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="reply_to is required")
+
+    if not await redis.exists(COMMENT_KEY.format(comment_id=comment.reply_to)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent comment not found or expired")
+
+    if not await redis.exists(UPDATE_KEY.format(update_id=comment.update_id)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
+
+    user_id = user.get("sub")
+    comment_id = str(uuid4())
+    response = CommentResponse(
+        update_id=comment.update_id,
+        comment_id=comment_id,
+        user_id=user_id,
+        nickname=comment.nickname,
+        text=comment.text,
+    )
+
+    await redis.set(COMMENT_KEY.format(comment_id=comment_id), response.json(), ex=expiration)
+    await redis.rpush(COMMENTS_KEY.format(update_id=comment.update_id), comment_id)
+    await redis.expire(COMMENTS_KEY.format(update_id=comment.update_id), expiration)
+
+    await redis.expire(UPDATE_KEY.format(update_id=comment.update_id), expiration)
+    await redis.expire(PROGRESS_KEY.format(update_id=comment.update_id), expiration)
+
+    return response
+
+
+@router.post("/check_comments", response_model=AllComments)
+async def check_comments(
+    update_id: str,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """
+    Return all comments (and replies) attached to an update.
+    """
+    comment_ids = await redis.lrange(COMMENTS_KEY.format(update_id=update_id), 0, -1)
+    comments = []
+    for comment_id in comment_ids:
+        raw = await redis.get(COMMENT_KEY.format(comment_id=comment_id))
+        if raw is None:
+            continue
+        comments.append(CommentResponse.parse_raw(raw))
+
+    return AllComments(update_id=update_id, comments=comments)
+
+
+@router.post("/check_update_progress", response_model=UpdateProgress)
+async def check_update_progress(
+    update_id: str,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """
+    Return the view/like/follow/dislike counters for an update.
+    """
+    if not await redis.exists(PROGRESS_KEY.format(update_id=update_id)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
+
+    raw = await redis.hgetall(PROGRESS_KEY.format(update_id=update_id))
+    # redis-py returns str keys/values when decode_responses=True; coerce to int either way.
+    counts = {k: int(v) for k, v in raw.items()}
+
+    return UpdateProgress(
+        update_id=update_id,
+        views=counts.get("views", 0),
+        likes=counts.get("likes", 0),
+        follows=counts.get("follows", 0),
+        dislikes=counts.get("dislikes", 0),
+    )
+
+
+@router.post("/mark_update_read")
+async def mark_update_read(
+    mark: MarkUpdateRead,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """
+    Record that a user viewed an update, and optionally like/follow/dislike it.
+    Views are only counted once per user per update.
+    """
+    user_id = user.get("sub")
+    progress_key = PROGRESS_KEY.format(update_id=mark.update_id)
+
+    if not await redis.exists(UPDATE_KEY.format(update_id=mark.update_id)):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
+
+    viewed_key = VIEWED_KEY.format(update_id=mark.update_id, user_id=user_id)
+    # SET ... NX only writes (and returns truthy) if the key didn't already exist,
+    # so this doubles as a "have we counted this user's view yet" check.
+    is_first_view = await redis.set(viewed_key, "1", ex=expiration, nx=True)
+    if is_first_view:
+        await redis.hincrby(progress_key, "views", 1)
+
+    if mark.like:
+        await redis.hincrby(progress_key, "likes", 1)
+    if mark.follow:
+        await redis.hincrby(progress_key, "follows", 1)
+    if mark.dislike:
+        await redis.hincrby(progress_key, "dislikes", 1)
+
+    return {"update_id": mark.update_id, "recorded": True}

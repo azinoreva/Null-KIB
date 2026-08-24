@@ -12,7 +12,7 @@ class Categories(str, Enum):
     local = "local"
     crime = "crime"
     weather = "weather"
-    
+
     # Business & Economy
     business = "business"
     finance = "finance"
@@ -24,7 +24,7 @@ class Categories(str, Enum):
     real_estate = "real_estate"
     jobs = "jobs"
     career = "career"
-    
+
     # Tech & Science
     technology = "technology"
     gadgets = "gadgets"
@@ -35,8 +35,8 @@ class Categories(str, Enum):
     space = "space"
     environment = "environment"
     climate = "climate"
-    
-    # Health & Lifestyle  
+
+    # Health & Lifestyle
     health = "health"
     medicine = "medicine"
     nutrition = "nutrition"
@@ -46,14 +46,14 @@ class Categories(str, Enum):
     parenting = "parenting"
     relationships = "relationships"
     lifestyle = "lifestyle"
-    
+
     # Education & Learning
     education = "education"
     academic = "academic"
     learning = "learning"
     books = "books"
     languages = "languages"
-    
+
     # Entertainment & Culture
     entertainment = "entertainment"
     movies = "movies"
@@ -63,7 +63,7 @@ class Categories(str, Enum):
     theater = "theater"
     celebrity = "celebrity"
     pop_culture = "pop_culture"
-    
+
     # Sports
     sports = "sports"
     football = "football"
@@ -73,7 +73,7 @@ class Categories(str, Enum):
     motorsports = "motorsports"
     esports = "esports"
     gaming = "gaming"
-    
+
     # Other Interests
     travel = "travel"
     food = "food"
@@ -88,7 +88,7 @@ class Categories(str, Enum):
     animals = "animals"
     hobbies = "hobbies"
     photography = "photography"
-    
+
     # Society
     religion = "religion"
     spirituality = "spirituality"
@@ -97,44 +97,51 @@ class Categories(str, Enum):
     activism = "activism"
     history = "history"
 
-# So updates are public, private updates are simply messages sent to everyone on updates list while global updates are not encrypted
+
+# So updates are public, private updates are simply messages sent to everyone on
+# updates list while global updates are not encrypted
 class Media(BaseModel):
     media_url: str
     media_type: str
-    media_description:str
+    media_description: str
+
 
 class updatesModel(BaseModel):
     nickname: str = Field(..., max_length=15, description="The name of the poster")
     media: Optional[Media] = Field(None, description="The media of the update")
     text: str = Field(..., max_length=10000, description="Not encrypted")
-    category: Categories 
-    hashtag: str = Field(..., max_length=10000, description="This is a tag that is used to deeply root the categories")
-
-
+    category: Categories
+    hashtag: str = Field(..., max_length=100, description="This is a tag that is used to deeply root the categories")
 
 
 class RequestUpdates(BaseModel):
-    user_ids: Optional[List[str]] = Field(None,"The user IDs to retrieve updates for, this is for people who want to see updates from specific people only and not everyone")
+    user_ids: Optional[List[str]] = Field(
+        None, description="The user IDs to retrieve updates for, this is for people who want to see updates from specific people only and not everyone"
+    )
     category: Optional[Categories] = Field(None)
     hashtags: Optional[List[str]] = Field(None)
-    before: Optional[int] = None
-    limit: int = Field(default=20, le=100)
+    before: Optional[int] = 0
+    limit: int = Field(default=20, le=500)
+
 
 # Return a list of hashtags that are available or trending.
 class ReturnListAvailable(BaseModel):
-    hashtags: List[str] = Field(..., max_length=10000, description="The list of hashtags")
+    hashtags: List[str] = Field(..., max_length=50, description="The list of hashtags")
+
 
 class MarkUpdateRead(BaseModel):
     update_id: str
     like: bool = Field(False, description="If the update has been liked")
     follow: bool = Field(False, description="If the updater has been followed")
     dislike: bool = Field(False, description="If the update has been disliked")
+    unfollow: bool = Field(False, description="If the updater has been unfollowed")
+
 
 class UpdatesResponse(BaseModel):
     update_id: str
     user_id: str
     nickname: Optional[str] = Field(None, description="The name of the poster")
-    text: str = Field(..., description="Could be encrypted or not payload to be saved for the user")
+    text: str = Field(..., description="Not encrypted text")
     expires: int
     media: Optional[Media] = Field(None, description="If the update is media, it is in here")
 
@@ -145,3 +152,27 @@ class UpdateProgress(BaseModel):
     likes: int
     follows: int
     dislikes: int
+
+
+class Comment(BaseModel):
+    update_id: str
+    reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
+    at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
+    nickname: Optional[str] = Field(None, description="The name of the poster")
+    text: str = Field(..., description="Not encrypted text")
+
+
+class CommentResponse(BaseModel):
+    update_id: str
+    comment_id: str
+    user_id: str
+    nickname: Optional[str] = Field(None, description="The name of the poster")
+    text: str = Field(..., description="Not encrypted text")
+
+
+# Now what happens is that if people keep commenting on a post the time of
+# expiration of that post keeps being extended. Else it dies off. This is to
+# protect the db from bloating.
+class AllComments(BaseModel):
+    update_id: str
+    comments: List[CommentResponse]
