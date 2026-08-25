@@ -2,10 +2,10 @@ import os, hashlib, json, asyncio, re
 from fastapi import APIRouter, FastAPI, WebSocket, WebSocketDisconnect, HTTPException, status, Request
 from pydantic import BaseModel
 import redis.asyncio as aioredis
- 
+
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Scope, Receive, Send
 from pathlib import Path
 from app.log import logger
 from app.utility.limiter import Limiter
@@ -14,205 +14,227 @@ from app.rules import rules
 from app.utility.config import settings
 from app.routers import api_router
 
-class RateLimitMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, limiter, rules_map):
-        super().__init__(app)
+
+class CustomTimeoutException(Exception):
+    """Internal exception to trigger a 408 response cleanly."""
+    pass
+
+
+class CustomPayloadTooLargeException(Exception):
+    """Internal exception to trigger a 413 response cleanly."""
+    pass
+
+
+class RateLimitMiddleware:
+    def __init__(self, app: ASGIApp, limiter, rules_map):
+        self.app = app
         self.limiter = limiter
-        self.rules_map = rules_map  # endpoint -> rule
-        self.pattern_rules = []  # list of (compiled regex, rule)
+        self.rules_map = rules_map
+        self.pattern_rules = []
 
         for path_pattern, rule in rules_map.items():
             if "{" in path_pattern and "}" in path_pattern:
-                # Convert path template to regex, e.g. /api/emergencies/{code} -> ^/api/emergencies/[^/]+$
                 regex_pattern = re.escape(path_pattern)
-                # Unescape braces because we need to interpret them
                 regex_pattern = regex_pattern.replace("\\{", "{").replace("\\}", "}")
                 regex_pattern = re.sub(r"\{[^/]+\}", "[^/]+", regex_pattern)
                 regex = re.compile(r"^" + regex_pattern + r"$")
                 self.pattern_rules.append((regex, rule))
 
     def _find_matching_rule(self, path: str):
-        # 1) exact match
         if path in self.rules_map:
             return self.rules_map[path]
-
-        # 2) template match
         for regex, rule in self.pattern_rules:
             if regex.match(path):
                 return rule
-
         return None
 
-    async def dispatch(self, request: Request, call_next):
-        path = request.url.path
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
+        request = Request(scope, receive=receive)
+        path = request.url.path
         rule = self._find_matching_rule(path)
 
         if rule:
             allowed, stage = await self.limiter.hit(rule, request, path)
-
             if not allowed:
-                # Soft throttle instead of hard block
                 delay = min((stage + 1) * 1.5, 6)
                 await asyncio.sleep(delay)
-
-                return JSONResponse(
+                response = JSONResponse(
                     status_code=429,
                     content={"detail": "Too many requests"}
                 )
-        return await call_next(request)
+                await response(scope, receive, send)
+                return
 
-    async def __call__(self, scope, receive, send):
-        # BaseHTTPMiddleware is built around the HTTP request/response cycle
-        # and does not reliably forward websocket lifecycle messages. Without
-        # this guard, a WS handshake passing through this middleware can fail
-        # to reach the router at all, which surfaces as a confusing 404
-        # rather than a clear error. Skip straight to the inner app for any
-        # non-http scope (e.g. "websocket", "lifespan").
+        await self.app(scope, receive, send)
+
+
+class EnforceJSONMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        await super().__call__(scope, receive, send)
 
+        request = Request(scope, receive=receive)
 
-class EnforceJSONMiddleware(BaseHTTPMiddleware):
-	async def dispatch(self, request: Request, call_next):
-		# No request body is expected for these methods.
-		if request.method in ("GET", "HEAD", "OPTIONS"):
-			return await call_next(request)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            content_length = request.headers.get("content-length")
+            transfer_encoding = request.headers.get("transfer-encoding", "")
+            has_body = (
+                (content_length is not None and content_length != "0")
+                or "chunked" in transfer_encoding.lower()
+            )
 
-		# Allow bodyless requests for methods like POST/DELETE where payload is optional.
-		content_length = request.headers.get("content-length")
-		transfer_encoding = request.headers.get("transfer-encoding", "")
-		has_body = (
-			(content_length is not None and content_length != "0")
-			or "chunked" in transfer_encoding.lower()
-		)
-		if not has_body:
-			return await call_next(request)
+            if has_body:
+                content_type = request.headers.get("content-type", "").lower()
+                if (
+                    "application/json" not in content_type
+                    and "+json" not in content_type
+                ):
+                    response = JSONResponse(
+                        {"detail": "Only application/json is allowed"},
+                        status_code=415,
+                    )
+                    await response(scope, receive, send)
+                    return
 
-		content_type = request.headers.get("content-type", "").lower()
-		if (
-			"application/json" not in content_type
-			and "+json" not in content_type
-		):
-			return JSONResponse(
-				{"detail": "Only application/json is allowed"},
-				status_code=415,
-			)
-
-		return await call_next(request)
-
-	async def __call__(self, scope, receive, send):
-		# Same reasoning as RateLimitMiddleware.__call__ above: JSON
-		# content-type enforcement is meaningless for a websocket handshake
-		# and BaseHTTPMiddleware isn't built to carry websocket scopes
-		# through its dispatch cycle. Bypass entirely for non-http scopes.
-		if scope["type"] != "http":
-			await self.app(scope, receive, send)
-			return
-		await super().__call__(scope, receive, send)
+        await self.app(scope, receive, send)
 
 
 class BodySizeLimiter:
-	def __init__(self, app, max_size=200_000, timeout=5):
-		self.app = app
-		self.max_size = max_size
-		self.timeout = timeout
+    """
+    Enforces a max size + read timeout on the *inbound request body only*.
 
-	async def __call__(self, scope, receive, send):
-		if scope["type"] != "http":
-			return await self.app(scope, receive, send)
+    Important: `receive()` is reused by ASGI for more than just body chunks.
+    Once the body has been fully read, downstream code (e.g. Starlette's
+    StreamingResponse / EventSourceResponse for SSE, or the disconnect
+    listener that wraps every response) keeps calling `receive()` to detect
+    client disconnects. For an SSE endpoint that connection can legitimately
+    sit open for minutes or hours. If we keep wrapping that call in our
+    request-body timeout, we kill the stream a few seconds in for no reason.
 
-		total_size = 0
-		responded_early = False
+    So: apply the timeout/size checks strictly while `body_done` is False.
+    Once the body is fully consumed (or there was never a body — GET/SSE
+    subscribe requests), pass `receive()` straight through untouched.
 
-		async def limited_receive():
-			nonlocal total_size, responded_early
-			try:
-				message = await asyncio.wait_for(receive(), timeout=self.timeout)
-			except asyncio.TimeoutError:
-				if not responded_early:
-					responded_early = True
-					await send({
-						"type": "http.response.start",
-						"status": 408,
-						"headers": [(b"content-type", b"application/json")],
-					})
-					await send({
-						"type": "http.response.body",
-						"body": b'{"detail":"Request timeout"}',
-					})
-				return {"type": "http.disconnect"}
+    We also track whether a response has already started, so that if the
+    timeout/size exception fires *after* the downstream app already began
+    sending a response (e.g. mid-SSE-stream), we don't attempt to originate
+    a second response and blow up ASGI's response-start invariant.
+    """
 
-			if message["type"] == "http.request":
-				body = message.get("body", b"")
-				total_size += len(body)
+    def __init__(self, app: ASGIApp, max_size=20_000, timeout=5):
+        self.app = app
+        self.max_size = max_size
+        self.timeout = timeout
 
-				if total_size > self.max_size:
-					if not responded_early:
-						responded_early = True
-						await send({
-							"type": "http.response.start",
-							"status": 413,
-							"headers": [(b"content-type", b"application/json")],
-						})
-						await send({
-							"type": "http.response.body",
-							"body": b'{"detail":"Request too large"}',
-						})
-					return {"type": "http.disconnect"}
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-			return message
+        total_size = 0
+        body_done = False
 
-		await self.app(scope, limited_receive, send)
+        async def limited_receive():
+            nonlocal total_size, body_done
 
-	
+            if body_done:
+                # No longer reading the request body - this is disconnect
+                # monitoring (e.g. SSE) or a repeat call after body end.
+                # Let it block/behave normally, no timeout applied.
+                return await receive()
+
+            try:
+                message = await asyncio.wait_for(receive(), timeout=self.timeout)
+            except asyncio.TimeoutError:
+                raise CustomTimeoutException()
+
+            if message["type"] == "http.request":
+                body = message.get("body", b"")
+                total_size += len(body)
+                if total_size > self.max_size:
+                    body_done = True
+                    raise CustomPayloadTooLargeException()
+                if not message.get("more_body", False):
+                    body_done = True
+            elif message["type"] == "http.disconnect":
+                body_done = True
+
+            return message
+
+        response_started = False
+
+        async def tracking_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except CustomTimeoutException:
+            if response_started:
+                # Too late to send a fresh response (e.g. mid SSE-stream).
+                # Let it propagate; Uvicorn logs it and drops the connection.
+                raise
+            response = JSONResponse({"detail": "Request timeout"}, status_code=408)
+            await response(scope, receive, send)
+        except CustomPayloadTooLargeException:
+            if response_started:
+                raise
+            response = JSONResponse({"detail": "Request too large"}, status_code=413)
+            await response(scope, receive, send)
+
+
 def create_app() -> FastAPI:
-	app = FastAPI(
-		title="Null-Backend",
-		docs_url="/docs",
-		redoc_url="/redoc"
-        )
-	
-	# Add CORS middleware
-	app.add_middleware(
-		CORSMiddleware,
-		allow_origins=["*"],
-		allow_credentials=True,
-		allow_methods=["*"],
-		allow_headers=["*"],
-	)
+    app = FastAPI(
+        title="Null-Backend",
+        docs_url="/docs",
+        redoc_url="/redoc"
+    )
 
-	app.add_middleware(BodySizeLimiter, max_size=20_000, timeout=5)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-	app.add_middleware(EnforceJSONMiddleware)
+    # Middleware execution order runs from bottom-to-top
+    app.add_middleware(
+        RateLimitMiddleware,
+        limiter=Limiter(),
+        rules_map=rules
+    )
+    app.add_middleware(EnforceJSONMiddleware)
+    app.add_middleware(BodySizeLimiter, max_size=20_000, timeout=5)
 
-	app.add_middleware(
-    RateLimitMiddleware,
-    limiter=Limiter(),
-    rules_map=rules
-	)
-	app.include_router(api_router)
+    app.include_router(api_router)
 
-	@app.on_event("startup")
-	async def startup_event():
-		"""Initialize Redis on startup."""
-		await init_redis(settings.redis_url)
-		app.state.redis = get_redis_client()
-		logger.info("Startup: Redis initialized and stored on app.state.redis")
+    @app.on_event("startup")
+    async def startup_event():
+        await init_redis(settings.redis_url)
+        app.state.redis = get_redis_client()
+        logger.info("Startup: Redis initialized and stored on app.state.redis")
 
-	@app.on_event("shutdown")
-	async def shutdown_event():
-		"""Dispose database and Redis connections on shutdown."""
-		await close_redis()
-		logger.info("Shutdown: Redis connection closed")
+    @app.on_event("shutdown")
+    async def shutdown_event():
+        await close_redis()
+        logger.info("Shutdown: Redis connection closed")
 
-	@app.get("/")
-	async def root() -> dict:
-		return {"message": "Null-Backend running", "status": "healthy"}
+    @app.get("/")
+    async def root() -> dict:
+        return {"message": "Null-Backend running", "status": "healthy"}
 
-	return app
+    return app
 
 
 app = create_app()

@@ -18,7 +18,12 @@ async def init_redis(redis_url: Optional[str] = None) -> aioredis.Redis:
         return redis_client
 
     redis_url = redis_url or os.getenv("REDIS_URL", "redis://localhost:6379")
-    redis_client = aioredis.from_url(redis_url, decode_responses=True)
+    redis_client = aioredis.from_url(redis_url, 
+                                    decode_responses=True, 
+                                    socket_timeout=30.0,       # Must be longer than SSE_BLOCK_MS
+                                    socket_connect_timeout=5.0,
+                                    socket_keepalive=True,
+                                    health_check_interval=10.0,)
 
     try:
         await redis_client.ping()

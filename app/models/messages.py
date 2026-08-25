@@ -69,7 +69,6 @@ class MessageEmit(BaseModel):
     logicalId: str
     messageType: MessageType
     message: str
-    userName: Optional[str]
     messageOrder: Optional[int]
     nonce: str
     timestamp: int
