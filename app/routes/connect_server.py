@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import Redis
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives import serialization
+
 
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
@@ -21,11 +23,11 @@ router = APIRouter(prefix="/auth", tags=["authentication"])
 # Configuration
 # ---------------------------------------------------------------------------
 
-SERVER_ID = "your-server-id"
+SERVER_ID = "server_1"
 
 # This is YOUR NULL AUTHORITY public key.
 # It is safe to distribute with the server.
-AUTHORITY_PUBLIC_KEY_B64 = "..."
+AUTHORITY_PUBLIC_KEY_B64 = "MCowBQYDK2VwAyEAySY7GxlHNxyhGPmkvez+Tt0lwCdbnZHglJuUxdE5wLM="
 
 CHALLENGE_TTL_SECONDS = 60
 
@@ -81,16 +83,18 @@ def credential_hash(credential: "Credential") -> str:
     ).hexdigest()
 
 
+
+
 def get_authority_public_key() -> Ed25519PublicKey:
     try:
-        return Ed25519PublicKey.from_public_bytes(
-            b64u_decode(AUTHORITY_PUBLIC_KEY_B64)
-        )
+        der = base64.b64decode(AUTHORITY_PUBLIC_KEY_B64)
+
+        return serialization.load_der_public_key(der)
+
     except Exception as exc:
         raise RuntimeError(
             "Invalid NULL authority public key configuration"
         ) from exc
-
 
 AUTHORITY_PUBLIC_KEY = get_authority_public_key()
 
@@ -148,6 +152,7 @@ class VerifyRequest(BaseModel):
     credential: Credential
 
     challenge_id: str = Field( min_length=32, max_length=128)
+    invite_code: str 
 
     # Signature over the challenge.
     proof: str = Field(
@@ -322,6 +327,8 @@ async def verify_authentication(
     # Never assume that because /challenge was called previously,
     # this request is trustworthy.
     validate_credential(credential)
+
+    # In this place confirm invite pin and after that store the invite with the user_id, so every time the user wants to login to this same server he needs the invite pin 
 
     redis_key = f"null:auth:challenge:{request.challenge_id}"
 

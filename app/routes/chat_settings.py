@@ -55,7 +55,7 @@ async def change_password(
     if not _user_.get("salt") or not _user_.get("password_hash"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not authenticated"
+            detail="User not authenticated !"
         )
     verified = await verify_password(request.current_password, _user_.get("salt"), _user_.get("password_hash"))
     if not verified:

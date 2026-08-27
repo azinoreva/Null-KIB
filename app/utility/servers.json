@@ -1,0 +1,13 @@
+[
+    {
+        "serverId": "server_1",
+        "serverName": "Null main Server",
+        "serverUrl": "https://nullrelay.com",
+        "mediaUrl": "https://media.nullrelay.com",
+        "mediaSizeLimit": 100000,
+        "mediaTimer": 86400,
+        "maxPayload": 5,
+        "capabilities": 0 
+
+    }
+]

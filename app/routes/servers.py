@@ -169,14 +169,16 @@ class AuthoritySigner:
         try:
             raw = b64u_decode(private_key_b64)
 
-            if len(raw) != 32:
-                raise ValueError(
-                    "Ed25519 private key must be 32 bytes"
+            if len(raw) == 32:
+                self._private_key = Ed25519PrivateKey.from_private_bytes(raw)
+            else:
+                private_key = serialization.load_der_private_key(
+                    raw,
+                    password=None,
                 )
-
-            self._private_key = (
-                Ed25519PrivateKey.from_private_bytes(raw)
-            )
+                if not isinstance(private_key, Ed25519PrivateKey):
+                    raise ValueError("Authority key is not an Ed25519 key")
+                self._private_key = private_key
 
         except Exception as exc:
             raise RuntimeError(
@@ -202,14 +204,10 @@ class AuthoritySigner:
 # ============================================================
 
 def get_authority_signer() -> AuthoritySigner:
-    signer = settings.signing_key
-
-    if signer is None:
-        raise RuntimeError(
-            "AuthoritySigner dependency has not been configured"
-        )
-
-    return signer
+    raw_key = settings.signing_key   # assume this is a base64 string
+    if raw_key is None:
+        raise RuntimeError("Authority private key not configured")
+    return AuthoritySigner(raw_key)
 
 
 Signer = Annotated[

@@ -7,6 +7,8 @@ load_dotenv()
 def get_hours_media_types() -> list[str]:
     raw = os.getenv("HOURS_MEDIA_TYPES", "")
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 @dataclass(frozen=True)
 class Settings:
 	jwe_secret: str = os.getenv("JWE_SECRET", "")
@@ -20,7 +22,9 @@ class Settings:
 	media_url: str = os.getenv("MEDIA_URL", "https://media.null.com")
 	server_name: str = os.getenv("SERVER_NAME", "Null-Official")
 	upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "") 
+    
 
-	signing_key: str = os.getenv("SIGNING_KEY", "")
+	signing_key: str = os.getenv("AUTHORITY_PRIVATE_KEY", "")
+      
 	hours_media_types: list[str] = field(default_factory=get_hours_media_types)
 settings = Settings()
