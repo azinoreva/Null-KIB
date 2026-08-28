@@ -101,7 +101,7 @@ class UserCreatePostProcess(UserCreate):
 
 class ReturnUserCreate(BaseModel):
     user_id: str
-    salt_version: str
+    salt_version: int
     security_token: str
     schema_version: int
     recovery_type: RecoveryPolicy

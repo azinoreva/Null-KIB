@@ -83,14 +83,14 @@ async def require_jwe_auth(request: Request,
 
 
 
-def _derive_encryption_key(password: str, salt: str, salt_version: str = "v1") -> jwk.JWK:
+def _derive_encryption_key(password: str, salt: str, salt_version: int = 1) -> jwk.JWK:
 	"""
 	Derive JWE key from password and salt.
 	
 	Args:
 		password: The password to derive the key from
 		salt: The salt value
-		salt_version: The version of salt algorithm to use (default: "v1")
+		salt_version: The version of salt algorithm to use (default: 1)
 	"""
 	# Combine password, salt, and version, then hash
 	combined = f"{password}:{salt}:{salt_version}".encode("utf-8")
@@ -111,7 +111,7 @@ async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]
 	"""
 	
 	# Create versioned salt
-	salt_version = "v1"
+	salt_version = 1
 	salt = hashlib.sha256(str(uuid4()).encode()).hexdigest()[:16]
 	salt_with_version = f"{salt_version}:{salt}"
 	
@@ -157,7 +157,7 @@ async def decrypt_token(token: str, password: str) -> dict:
 	Args:
 		token: Encrypted token in format v1:salt:jwe_token
 		password: Password used during encryption
-		salt_version: The version of salt algorithm to use (default: "v1")
+		salt_version: The version of salt algorithm to use (default: 1)
 		
 	Returns:
 		Payload dict on success, False on decryption failure

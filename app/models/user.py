@@ -58,7 +58,7 @@ class SignIn(BaseModel):
     password: str
     user_id: Optional[str] = Field(None, description="The user id of the user")
     encrypted_document_blob: Optional[str]  = Field(None, description ="This is not the password. This is for when the user is not known by the server. But thier blob exist. Lets say the server gets wiped this is recovery")
-    salt_version: Optional[str] = Field(None, description = "This is in case the salt changes in the future")
+    salt_version: Optional[int] = Field(None, description="The version of the salt. This is used to verify the password")
 
 
 class RecreateData(BaseModel):
