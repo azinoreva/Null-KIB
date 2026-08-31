@@ -1,4 +1,4 @@
-import json, time, hashlib, secrets
+import json, time, hashlib, secrets, string
 from typing import Optional
 from fastapi import APIRouter, HTTPException, status, Depends
 from pydantic import BaseModel, Field
@@ -9,6 +9,7 @@ from app.routes.authorisations import verify_password, hash_password, normalize_
 from enum import Enum
 from app.utility.expo import send_push_message
 from app.utility.mails_n_sms import send_otp_sms
+
 
 router = APIRouter(prefix="/account", tags=["account"])
 
@@ -472,3 +473,49 @@ async def edit_my_phone_number(
                 else "Phone updated successfully"
             )
         }
+
+
+def create_random_string():
+    # Combines letters (a-z, A-Z) and digits (0-9)
+    alphabet = string.ascii_letters + string.digits
+    # Securely picks 8 random characters and joins them into a string
+    return ''.join(secrets.choice(alphabet) for _ in range(8))
+
+class InviteContact(BaseModel):
+    user_id: str
+    passcode:str
+    deeplink:str
+class InviteAContact(BaseModel):
+    public_key: str = Field(..., max_length= 60)
+@router.post("/invite-contact", ResponseModel=InviteContact)
+async def invite_a_contact(
+    contact: InviteContact,
+    current_user: str = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client)    
+):
+    # Store the passcode in redis
+    user_id = current_user["sub"]
+    passcode = create_random_string()
+    await redis.set(f"invite{user_id}-{passcode}", public_key, ex=3600*24)
+    # create deeplink
+    link = f"https://app.nullserver.com/invite/{user_id}-{contact.passcode}"
+
+    return InviteContact(
+        user_id=user_id,
+        passcode=contact.passcode,
+        deeplink=link
+    )
+class AcceptInvite(BaseModel):
+    passcode:str
+    user_id:str
+@router.post("/accept-an-invite")
+async def accept_an_invite(
+    invite: AcceptInvite,
+    current_user: str = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client)
+):
+    # get the invite from redis
+    invite_data = await redis.get(f"invite{invite.user_id}-{invite.passcode}")
+    if invite_data is None:
+        raise HTTPException(status_code=404, detail="Invite not found or expired")
+    return invite_data
