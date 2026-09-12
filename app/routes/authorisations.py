@@ -86,11 +86,12 @@ async def create_new_user_preprocess(
     # Set the pin in Redis for 10 minutes
     await redis.set(f"otp_{phone_number}", pin, ex=600)  # 600 seconds = 10 minutes
 
+    # remove later
+    print(pin)
     return {    
         "phone_number": phone_number,
         "otp_sent": True,
-        "message": "A pin has been sent to your phone number. It will expire in 10 minutes.",
-        "otp": pin  # For testing purposes, you might want to return the pin. Remove this in production.
+        "message": "A pin has been sent to your phone number. It will expire in 10 minutes."
         }
 
 class UserCreatePostProcess(UserCreate):

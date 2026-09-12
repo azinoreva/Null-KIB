@@ -46,3 +46,221 @@ curl -X 'POST' \
 }
 
 
+
+
+
+
+
+
+
+
+
+
+Exactly. **That is probably the better architecture.** It removes the need for NULL Main to maintain a permanent SSE connection to every user just for this one edge case.
+
+The key is to make **"exchange list check" part of the app's normal online handshake**.
+
+### Normal startup
+
+Whenever NULL opens:
+
+```text
+App starts
+   ↓
+Connect / authenticate normally
+   ↓
+CALL NULL Main
+   ↓
+"Do you have any pending exchanges for me?"
+   ↓
+NULL Main
+   ├── No → continue normally
+   └── Yes → return pending exchanges
+```
+
+So the client might make something conceptually like:
+
+```http
+POST /v1/exchange/pull
+```
+
+with the user's authenticated identity.
+
+NULL Main responds:
+
+```json
+{
+  "exchanges": [
+    {
+      "exchange_id": "...",
+      "from_user": "...",
+      "reason": "route_unavailable",
+      "created_at": "..."
+    }
+  ]
+}
+```
+
+The client then processes those exchanges.
+
+---
+
+## The really nice part
+
+Suppose Alice's Church Server dies.
+
+Alice tries:
+
+```text
+Alice → Church Server → Bob
+                     ✕
+```
+
+She gets your defined `send_endpoint = 404`.
+
+Alice then tells NULL Main:
+
+```text
+"Bob needs a route negotiation."
+```
+
+NULL Main simply stores a **pending exchange** for Bob.
+
+It doesn't need to contact Bob.
+
+Later Bob opens NULL:
+
+```text
+Bob → NULL Main
+      "Any pending exchanges?"
+```
+
+NULL Main:
+
+```text
+YES
+Alice wants to negotiate a new route.
+```
+
+Bob responds with his server list.
+
+Then the negotiation can proceed.
+
+---
+
+# And this makes NULL Main dramatically simpler
+
+You no longer have:
+
+```text
+NULL Main
+ ├── millions of permanent SSE connections
+ ├── presence management
+ ├── notification infrastructure
+ └── route negotiation
+```
+
+Instead:
+
+```text
+NULL Main
+ ├── identity registry
+ ├── pending exchanges
+ └── route negotiation/control messages
+```
+
+It's basically a **mailbox for control-plane events**.
+
+And that's a very different scaling problem.
+
+A pending exchange might be tiny:
+
+```text
+exchange_id
+recipient_id
+sender_id
+exchange_type
+encrypted_payload
+created_at
+expires_at
+```
+
+You don't need to keep a massive live connection open.
+
+---
+
+## There's an even better consequence
+
+You can make the exchange endpoint **idempotent**.
+
+Every time the application comes online:
+
+```text
+PULL pending exchanges
+```
+
+If the request fails:
+
+```text
+try again next startup
+```
+
+If the application crashes halfway through processing:
+
+```text
+next startup → pull again
+```
+
+So you don't need to worry about "what if Bob missed the notification?"
+
+There **is no notification to miss**.
+
+NULL Main has a durable pending control event.
+
+---
+
+### The architecture becomes beautifully asymmetric
+
+**Normal communication:**
+
+```text
+Alice ───────► Server X ───────► Bob
+```
+
+**Route failure:**
+
+```text
+Alice ───────► NULL Main
+                  │
+                  │ pending exchange
+                  ▼
+              [mailbox]
+```
+
+**Bob comes online:**
+
+```text
+Bob ─────────► NULL Main
+                  │
+                  ▼
+            pending exchange
+                  │
+                  ▼
+              Bob client
+```
+
+**Route negotiated:**
+
+```text
+Alice ─────────► Common Server ─────────► Bob
+```
+
+And NULL Main goes back to doing basically nothing.
+
+That's actually a **much stronger design** than keeping everyone permanently connected to NULL Main.
+
+The important conceptual distinction is:
+
+> **NULL Main doesn't need to know that Bob is online. It only needs to guarantee that Bob can discover that something happened when he next comes online.**
+
+That's a much cheaper guarantee to provide.
