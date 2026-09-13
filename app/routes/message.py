@@ -4,7 +4,7 @@ from time import time
 from typing import Optional
 from redis.exceptions import ConnectionError, TimeoutError
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Header
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Header
 from fastapi.responses import StreamingResponse
 from starlette.status import HTTP_403_FORBIDDEN
 from redis.asyncio import Redis
@@ -12,12 +12,12 @@ from redis.asyncio import Redis
 from app.models.messages import Message, MessageEmit
 from app.utility.auth import require_jwe_auth
 from app.utility._redis import get_redis_client
+from app.utility.config import settings
 
 PRESENCE_TTL_SECONDS = int(os.environ.get("PRESENCE_TTL_SECONDS", "20"))
 SSE_BLOCK_MS = 15000  # how long each XREAD blocks waiting for new stream entries
 
 protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
-server_id = os.environ.get("SERVER_ID", "1")
 router = APIRouter(prefix="", tags=["messages"])
 
 STREAM_MAXLEN = 1000
@@ -54,7 +54,7 @@ async def emit_message(
         nonce=message.nonce,
         timestamp=timestamp,
         protocolVersion=protocol_version,
-        serverId=server_id,
+        serverId=settings.server_id,
         senderSequence=message.senderSequence,
     )
 
@@ -93,7 +93,7 @@ import uuid, os, asyncio
 from time import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Header
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Header
 from fastapi.responses import StreamingResponse
 from starlette.status import HTTP_403_FORBIDDEN
 from redis.asyncio import Redis
@@ -102,12 +102,12 @@ import redis.exceptions
 from app.models.messages import Message, MessageEmit
 from app.utility.auth import require_jwe_auth
 from app.utility._redis import get_redis_client
+from app.utility.config import settings
 
 PRESENCE_TTL_SECONDS = int(os.environ.get("PRESENCE_TTL_SECONDS", "20"))
 SSE_BLOCK_MS = 15000  # how long each XREAD blocks waiting for new stream entries
 
 protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
-server_id = os.environ.get("SERVER_ID", "1")
 router = APIRouter(prefix="", tags=["messages"])
 
 STREAM_MAXLEN = 1000
@@ -149,7 +149,7 @@ async def emit_message(
         nonce=message.nonce,
         timestamp=timestamp,
         protocolVersion=protocol_version,
-        serverId=server_id,
+        serverId=settings.server_id,
         senderSequence=message.senderSequence,
     )
 
@@ -306,7 +306,7 @@ async def subscribe(
 
 @router.post("/presence")
 async def presence_check(
-    user_ids: list[str],
+    user_ids: list[str] = Body(..., max_length=100),
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
 ):
@@ -346,7 +346,7 @@ async def pull_messages(
 
 @router.post("/messages/ack")
 async def ack_messages(
-    message_ids: list[str],
+    message_ids: list[str] = Body(..., max_length=100),
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
 ):

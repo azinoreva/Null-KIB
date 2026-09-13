@@ -97,7 +97,7 @@ async def create_new_user_preprocess(
 class UserCreatePostProcess(UserCreate):
     pin: str = Field(..., min_length=6, max_length=6)
     password: str = Field(..., min_length=8, max_length=20)
-    encrypted_blob: str
+    encrypted_blob: str = Field(..., max_length=10000)
 
 
 class ReturnUserCreate(BaseModel):
@@ -247,7 +247,7 @@ async def invite_user(
 
 class UserCreatePassword(BaseModel):
     password: str = Field(max_length=20, min_length=8)
-    encrypted_blob:str 
+    encrypted_blob:str = Field(..., max_length=10000) 
 
 @router.post("/create-user", response_model=ReturnUserCreate) 
 async def create_user(

@@ -16,8 +16,8 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
 ADMIN_USERNAME  = os.environ.get("ADMIN_USERNAME")
 
 class Admin(BaseModel):
-    username: str = Field(..., description="Admin username")
-    password: str = Field(..., description="Admin password")
+    username: str = Field(..., max_length=64, description="Admin username")
+    password: str = Field(..., max_length=128, description="Admin password")
 
 def check_password_and_username(password: str, username: str):
     if password == ADMIN_PASSWORD and username == ADMIN_USERNAME:

@@ -21,8 +21,8 @@ class RecoveryPolicy(str, Enum):
     LOCKDOWN = "lockdown"
 # This information must sit in database.
 class UserAccount(BaseModel):
-    _id: str
-    phone_number: Optional[str]
+    _id: str = Field(..., max_length=50)
+    phone_number: Optional[str] = Field
     recovery_type: RecoveryPolicy
     salt: str  # Salt used to hash password
     password: str # Hashed password
@@ -31,7 +31,7 @@ class UserAccount(BaseModel):
     push_notification_token: Optional[list]
     date_created: int
     settings_blob: Optional[str]
-    encrypted_blob: Optional[str]  # Encrypted blob of password so that the user can sign in when they forget their password. This is a one-time encrypted blob that is created when the user signs up. It is used to create a new password for the user when they forget their password. The encrypted blob is created using the user's password and a salt. The salt version is stored in the database so that we can use the correct salt version when decrypting the blob. The encrypted blob is deleted after it is used to create a new password for the user. This is to ensure that the user cannot use the same encrypted blob to create multiple passwords. The encrypted blob is also deleted after 24 hours to ensure that it cannot be used after that time period.
+    encrypted_blob: Optional[str] = Field(max_length=10000) # Encrypted blob of password so that the user can sign in when they forget their password. This is a one-time encrypted blob that is created when the user signs up. It is used to create a new password for the user when they forget their password. The encrypted blob is created using the user's password and a salt. The salt version is stored in the database so that we can use the correct salt version when decrypting the blob. The encrypted blob is deleted after it is used to create a new password for the user. This is to ensure that the user cannot use the same encrypted blob to create multiple passwords. The encrypted blob is also deleted after 24 hours to ensure that it cannot be used after that time period.
     schema_version: int = Field(default=1, description="Version of the schema")
     class Config:
         schema_extra = {
@@ -54,15 +54,15 @@ class UserAccount(BaseModel):
 
 
 class SignIn(BaseModel):
-    phone_number: Optional[str] = Field(None, description="The phone number of the user")
-    password: str
-    user_id: Optional[str] = Field(None, description="The user id of the user")
-    encrypted_document_blob: Optional[str]  = Field(None, description ="This is not the password. This is for when the user is not known by the server. But thier blob exist. Lets say the server gets wiped this is recovery")
+    phone_number: Optional[str] = Field(None, min_length=10, max_length=15, description="The phone number of the user")
+    password: str = Field(..., min_length=8, max_length=20)
+    user_id: Optional[str] = Field(None, min_length=32, max_length=36, description="The user id of the user")
+    encrypted_document_blob: Optional[str]  = Field(None, max_length=10000, description ="This is not the password. This is for when the user is not known by the server. But thier blob exist. Lets say the server gets wiped this is recovery")
     salt_version: Optional[int] = Field(None, description="The version of the salt. This is used to verify the password")
 
 
 class RecreateData(BaseModel):
-    password: str
+    password: str = Field(min_length=8, max_length=20)
 
 
 class ForgotPassword(BaseModel):

@@ -9,18 +9,18 @@ from app.routes.authorisations import verify_password, hash_password, normalize_
 from enum import Enum
 from app.utility.expo import send_push_message
 from app.utility.mails_n_sms import send_otp_sms
+from app.utility.config import settings
 
 
 router = APIRouter(prefix="/account", tags=["account"])
 
-server_id = os.getenv("SERVER_ID")
 server_name=os.getenv("SERVER_NAME") 
 server_url=os.getenv("SERVER_URL")
 # -------------------------------------------------------------------------
 # MODELS
 # -------------------------------------------------------------------------
 class PasswordChangeRequest(BaseModel):
-    encrypted_blob: str
+    encrypted_blob: str = Field(max_length=10000)
     current_password: str = Field(min_length=8, max_length=15)
     new_password: str = Field(min_length=8, max_length=15)  
 
@@ -86,7 +86,7 @@ async def change_password(
         message="Password successfully changed. New encrypted token generated."
     )
 class PushToken(BaseModel):
-    token: str = Field(..., description="Push notification token for the user")
+    token: str = Field(..., max_length=255, description="Push notification token for the user")
 @router.post("/push-notification-token")
 async def set_push_notification_token(
     token: PushToken,
@@ -147,7 +147,7 @@ class NotificationType( str, Enum):
     SERVER_MESSAGE = "server_message"
 
 class SentTo(BaseModel):
-    user_id:str
+    user_id:str = Field(..., max_length=36)
     notification_type: NotificationType
     message: Optional[str] = Field(None, max_length=100, description="Message content for MESSAGE notification type. Max length 100 characters.")
 
@@ -511,11 +511,11 @@ async def invite_a_contact(
         user_id=user_id,
         passcode=passcode,
         deeplink=link,
-        server_id=server_id
+        server_id=settings.server_id
     )
 class AcceptInvite(BaseModel):
-    passcode:str
-    user_id:str
+    passcode:str = Field(..., max_length=32)
+    user_id:str = Field(..., max_length=36)
 @router.post("/accept-an-invite")
 async def accept_an_invite(
     invite: AcceptInvite,

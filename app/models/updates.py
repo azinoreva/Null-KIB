@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Optional, List, Annotated
 from enum import Enum
 
 class Categories(str, Enum):
@@ -101,9 +101,9 @@ class Categories(str, Enum):
 # So updates are public, private updates are simply messages sent to everyone on
 # updates list while global updates are not encrypted
 class Media(BaseModel):
-    media_url: str
-    media_type: str
-    media_description: str
+    media_url: str  = Field(..., description="The URL of the media", max_length=400)
+    media_type: str  = Field(..., description="The type of the media", max_length=10)
+    media_description: str  = Field(..., description="The description of the media", max_length=300)
 
 
 class updatesModel(BaseModel):
@@ -115,12 +115,10 @@ class updatesModel(BaseModel):
 
 
 class RequestUpdates(BaseModel):
-    user_ids: Optional[List[str]] = Field(
-        None, description="The user IDs to retrieve updates for, this is for people who want to see updates from specific people only and not everyone"
-    )
+    user_ids: Optional[List[str]] = Field(None, description="The user IDs to retrieve updates for, this is for people who want to see updates from specific people only and not everyone", max_length=100)
     category: Optional[Categories] = Field(None)
-    hashtags: Optional[List[str]] = Field(None)
-    before: Optional[int] = 0
+    hashtags: Optional[List[Annotated[str, Field(max_length=20)]]] = Field(None, max_length = 10)
+    before: Optional[int] = Field(default=0, description="The timestamp before which to retrieve updates", le = 500)
     limit: int = Field(default=20, le=500)
 
 
@@ -130,7 +128,7 @@ class ReturnListAvailable(BaseModel):
 
 
 class MarkUpdateRead(BaseModel):
-    update_id: str
+    update_id: str = Field(..., max_length=40)
     like: bool = Field(False, description="If the update has been liked")
     follow: bool = Field(False, description="If the updater has been followed")
     dislike: bool = Field(False, description="If the update has been disliked")
@@ -141,7 +139,7 @@ class UpdatesResponse(BaseModel):
     update_id: str
     user_id: str
     nickname: Optional[str] = Field(None, description="The name of the poster")
-    text: str = Field(..., description="Not encrypted text")
+    text: str = Field(..., description="Not encrypted text", max_length=1000)
     expires: int
     media: Optional[Media] = Field(None, description="If the update is media, it is in here")
 
@@ -155,11 +153,11 @@ class UpdateProgress(BaseModel):
 
 
 class Comment(BaseModel):
-    update_id: str
-    reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
-    at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
-    nickname: Optional[str] = Field(None, description="The name of the poster")
-    text: str = Field(..., description="Not encrypted text")
+    update_id: str  = Field(..., max_length=40)
+    reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment", max_length=40)  
+    at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment", max_length=100) 
+    nickname: Optional[str] = Field(None, description="The name of the poster", max_length=40) 
+    text: str = Field(..., description="Not encrypted text")  
 
 
 class CommentResponse(BaseModel):

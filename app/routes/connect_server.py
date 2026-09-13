@@ -14,6 +14,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives import serialization
 
+from app.utility.config import settings
 
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
@@ -22,8 +23,6 @@ router = APIRouter(prefix="/auth", tags=["authentication"])
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-
-SERVER_ID = "server_1"
 
 # This is YOUR NULL AUTHORITY public key.
 # It is safe to distribute with the server.
@@ -152,7 +151,7 @@ class VerifyRequest(BaseModel):
     credential: Credential
 
     challenge_id: str = Field( min_length=32, max_length=128)
-    invite_code: str 
+    invite_code: str = Field(..., max_length=32) 
 
     # Signature over the challenge.
     proof: str = Field(
@@ -192,7 +191,7 @@ def validate_credential(credential: Credential) -> None:
     # Credential must be intended for THIS server.
     if not secrets.compare_digest(
         credential.server_id,
-        SERVER_ID,
+        settings.server_id,
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

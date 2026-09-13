@@ -1,6 +1,7 @@
 from enum import IntEnum
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
+
 
 
 
@@ -58,8 +59,8 @@ class MessageType(IntEnum):
 
 # Note that metadata can be used to expand this. But this is version 1
 class Recipients(BaseModel):
-    userId: str
-    userName: Optional[str]
+    userId: str = Field(..., description="The ID of the user to send the message to", max_length=36)
+    userName: Optional[str]  = Field(None, description="The name of the user to send the message to", max_length=50)
 
 
 class MessageEmit(BaseModel):
@@ -80,13 +81,13 @@ class MessageEmit(BaseModel):
 # app/models/messages.py — only the two changed classes shown, rest unchanged
 
 class Message(BaseModel):
-    recipient_ids: list[Recipients]
-    messageId: str
-    logicalId: str
-    conversationId:str
+    recipient_ids: list[Recipients]  = Field(..., description="The IDs of the users to send the message to", max_length=1000)
+    messageId: str  = Field(..., description="The ID of the message", max_length=36)
+    logicalId: str  = Field(..., description="The logical ID of the message", max_length=36)
+    conversationId:str  = Field(..., description="The conversation id of the message usually the user_id", max_length=36)
     messageType: MessageType
-    message: str
-    messageOrder: Optional[int] = None
-    nonce: str
-    senderSequence: int
+    message: str  = Field(..., description="The message to send", max_length=10000)
+    messageOrder: Optional[int] = Field(None, description="The order of the message in the conversation", max_digits=10000000000)
+    nonce: str  = Field(..., description="The nonce of the message", max_length=36)
+    senderSequence: int = Field(..., description="The sequence of the message", le=10000000000)
 

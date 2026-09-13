@@ -52,7 +52,7 @@ class MediaSendResponse(BaseModel):
     size: int
 
 class MediaReceive(BaseModel):
-    file_id: str
+    file_id: str = Field(..., max_length=36)
     size: int
 
 class MediaReceiveResponse(BaseModel):
