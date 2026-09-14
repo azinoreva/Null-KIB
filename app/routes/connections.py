@@ -1,63 +1,184 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from typing import Optional
-from time import time
-from uuid import uuid4
-from enum import Enum
-from cryptography.hazmat.primitives.asymmetric import ed25519
+import json
+import secrets
+
 from app.utility.auth import require_jwe_auth
 from app.utility.config import settings
 from app.utility._redis import get_redis_client
 from redis.asyncio import Redis
-import json
 
 
 router = APIRouter(prefix="/connections", tags=["connections"])
 
+# ---- Tunables ---------------------------------------------------------------
+MIN_EXPIRY_SECONDS       = 60
+MAX_EXPIRY_SECONDS       = 48 * 60 * 60   # 48 hours
+DEFAULT_EXPIRY_SECONDS   = 10 * 60        # preserves previous 10-minute default
+MAX_BRUTE_FORCE_DELAY    = 3600           # cap lockout at 1 hour
+BRUTE_FORCE_WINDOW       = 3600           # attempt counter resets after 1h
+# -----------------------------------------------------------------------------
+
+
 class Contact(BaseModel):
-    """A contact to send to another user"""
+    """A contact to send to another user."""
     nickname: str = Field(..., description="The name of the contact", max_length=50)
     title: str = Field(..., description="The title of the contact", max_length=100)
     bio: str = Field(..., description="The bio of the contact", max_length=500)
     public_key: str = Field(..., description="The public key of the contact", max_length=128)
-    avatar: Optional[str] = Field(None, description="The avatar of the contact", max_length=29000) 
+    avatar: Optional[str] = Field(None, description="The avatar of the contact", max_length=29000)
 
-# What happens here is that this can only be used once but expires after 10 minutes
+
+class SendContactRequest(BaseModel):
+    """Payload for creating a shareable contact."""
+    contact: Contact
+    expires_in: int = Field(
+        DEFAULT_EXPIRY_SECONDS,
+        ge=MIN_EXPIRY_SECONDS,
+        le=MAX_EXPIRY_SECONDS,
+        description="Seconds until the contact link expires (max 48 hours).",
+    )
+    one_time: bool = Field(
+        False,
+        description="If true, the contact can only be fetched once, then it's destroyed.",
+    )
+
+
+class ContactKey(BaseModel):
+    contact_key: str = Field(..., min_length=8, max_length=64)
+
+
+# ---- Redis key helpers ------------------------------------------------------
+def _data_key(key: str) -> str:      return f"contact:data:{key}"
+def _one_time_key(key: str) -> str:  return f"contact:ot:{key}"
+def _owner_key(user_id: str) -> str: return f"contact:user:{user_id}"
+def _lock_key(user_id: str) -> str:  return f"bruteforce:contact:lock:{user_id}"
+def _count_key(user_id: str) -> str: return f"bruteforce:contact:count:{user_id}"
+
+
+# ---- Brute-force helpers ----------------------------------------------------
+async def _enforce_backoff(redis: Redis, user_id: str) -> None:
+    """Raise 429 if the user is currently locked out."""
+    ttl = await redis.ttl(_lock_key(user_id))
+    if ttl and ttl > 0:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed attempts. Try again in {ttl} seconds.",
+            headers={"Retry-After": str(ttl)},
+        )
+
+
+async def _record_failure(redis: Redis, user_id: str) -> None:
+    """Increment the failure counter and apply exponential backoff."""
+    count_key = _count_key(user_id)
+    lock_key = _lock_key(user_id)
+
+    attempts = await redis.incr(count_key)
+    # Reset the counter window on every failure.
+    await redis.expire(count_key, BRUTE_FORCE_WINDOW)
+
+    # 1s, 2s, 4s, 8s, ... capped at MAX_BRUTE_FORCE_DELAY.
+    delay = min(2 ** min(attempts - 1, 20), MAX_BRUTE_FORCE_DELAY)
+    await redis.set(lock_key, "1", ex=delay)
+
+
+async def _clear_failures(redis: Redis, user_id: str) -> None:
+    await redis.delete(_lock_key(user_id), _count_key(user_id))
+
+
+# ---- Atomic fetch-and-consume -----------------------------------------------
+# Returns the payload, and if the one-time marker exists, deletes both
+# the payload and the marker in the same atomic step.
+FETCH_SCRIPT = """
+local value = redis.call('GET', KEYS[1])
+if not value then
+    return nil
+end
+if redis.call('EXISTS', KEYS[2]) == 1 then
+    redis.call('DEL', KEYS[1])
+    redis.call('DEL', KEYS[2])
+end
+return value
+"""
+
 
 @router.post("/send_contact")
 async def send_contact(
-    contact: Contact,
+    payload: SendContactRequest,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client)
+    redis: Redis = Depends(get_redis_client),
 ):
-    "Send a contact to another user"
-    key = str(uuid4())
-    user_id = user["sub"]
-    contact_data = {
-        **contact.model_dump(),
-        "contact_id": user_id,
-        "server_id": settings.server_id
-    }
-    # before saving first check if the contact is already in the database
-    already_saved = await redis.get(f"contact{user_id}")
-    if already_saved:
-        # Return the url for getting the contact
-        return {"url": f"https://null.app/{settings.server_id}/c/{already_saved}"}
-    # Save it if it was not there.
-    await redis.set(key, json.dumps(contact_data), ex=600)
-    await redis.set(f"contact{user_id}", key)
+    """Create a shareable contact link.
 
-    return {"url": f"https://null.app/{settings.server_id}/c/{key}"}
+    The sender chooses how long the link lives (up to 48 hours) and whether
+    it is single-use. If the sender already has a live, reusable link, we
+    return it instead of creating a duplicate.
+    """
+    user_id = user["sub"]
+
+    # Reuse an existing shareable link for this user if there is one.
+    existing = await redis.get(_owner_key(user_id))
+    if existing:
+        ttl = await redis.ttl(_data_key(existing))
+        if ttl and ttl > 0:
+            return {
+                "url": f"https://null.app/{settings.server_id}/c/{existing}",
+                "expires_in": ttl,
+                "one_time": False,
+            }
+        # Stale pointer; clean up and continue to create a new link.
+        await redis.delete(_owner_key(user_id))
+
+    key = secrets.token_urlsafe(16)  # ~128 bits of entropy
+    contact_data = {
+        **payload.contact.model_dump(),
+        "contact_id": user_id,
+        "server_id": settings.server_id,
+    }
+
+    pipe = redis.pipeline()
+    pipe.set(_data_key(key), json.dumps(contact_data), ex=payload.expires_in)
+    if payload.one_time:
+        pipe.set(_one_time_key(key), "1", ex=payload.expires_in)
+    else:
+        # Only non-one-time links are remembered for reuse.
+        pipe.set(_owner_key(user_id), key, ex=payload.expires_in)
+    await pipe.execute()
+
+    return {
+        "url": f"https://null.app/{settings.server_id}/c/{key}",
+        "expires_in": payload.expires_in,
+        "one_time": payload.one_time,
+    }
 
 
 @router.post("/get_contact")
 async def get_contact(
-    contact_key: str,
+    payload: ContactKey,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client)
+    redis: Redis = Depends(get_redis_client),
 ):
-    "Get a contact from another user"
-    contact = await redis.get(contact_key)
-    if contact:
-        return json.loads(contact)
-    return {"error": "Contact not found"}
+    """Fetch a shared contact by its key, subject to brute-force protection."""
+    user_id = user["sub"]
+
+    # Fail fast if we're currently in a backoff window.
+    await _enforce_backoff(redis, user_id)
+
+    raw = await redis.eval(
+        FETCH_SCRIPT,
+        2,
+        _data_key(payload.contact_key),
+        _one_time_key(payload.contact_key),
+    )
+
+    if raw is None:
+        await _record_failure(redis, user_id)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Contact not found",
+        )
+
+    # Legitimate fetch — reset the failure counter.
+    await _clear_failures(redis, user_id)
+    return json.loads(raw)

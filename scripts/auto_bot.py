@@ -7,7 +7,7 @@ incoming data (API responses + SSE messages) to disk, obtains an access token,
 opens an SSE subscription, then runs random chat + update loops.
 
 Usage:
-    python scripts/auto_bot.py [--recipients id1,id2] [--companions 1] [--run-for 300]
+    python scripts/auto_bot.py [--recipients id1,id2] [--bots 10] [--target-user <id>] [--run-for 300]
 """
 
 import argparse
@@ -273,14 +273,18 @@ class AutoBot:
         self.refresh_token = doc["refresh_token"]
         return doc
 
-    async def share_contact(self) -> None:
+    async def share_contact(self, target_user: str | None = None) -> None:
         if not self.access_token:
             return
         payload = {
-            "nickname": random.choice(NICKNAMES),
-            "title": random.choice(CONTACT_TITLES),
-            "bio": random.choice(CONTACT_BIOS),
-            "public_key": self.public_key,
+            "contact": {
+                "nickname": random.choice(NICKNAMES),
+                "title": random.choice(CONTACT_TITLES),
+                "bio": random.choice(CONTACT_BIOS),
+                "public_key": self.public_key,
+            },
+            "expires_in": 600,
+            "one_time": False,
         }
         resp = await self._post_raw(SEND_CONTACT, payload, self.auth_headers)
         body = self._json_or_raw(resp)
@@ -292,16 +296,20 @@ class AutoBot:
         self.logger.log_outbox({"kind": "contact", "url": url or body,
                                 "ts": int(time.time())})
         print(f"[contact] shared card -> {url or body}")
-        if url and self.peer_ids:
+        if url and target_user:
+            await self.send_message(
+                target_user, f"here's my contact card: {url}"
+            )
+        elif url and self.peer_ids:
             target = random.choice(list(self.peer_ids))
             await self.send_message(
                 target, f"here's my contact card: {url}"
             )
 
-    async def contact_loop(self, interval: int) -> None:
+    async def contact_loop(self, interval: int, target_user: str | None = None) -> None:
         while True:
             try:
-                await self.share_contact()
+                await self.share_contact(target_user=target_user)
             except httpx.HTTPError as exc:
                 print(f"[contact] error: {exc}")
             await asyncio.sleep(interval)
@@ -500,7 +508,9 @@ class Coordinator:
                 tasks.append(asyncio.create_task(bot.subscribe()))
                 tasks.append(asyncio.create_task(bot.chat_loop(self.args.chat_interval)))
                 tasks.append(asyncio.create_task(bot.updates_loop(self.args.updates_interval)))
-                tasks.append(asyncio.create_task(bot.contact_loop(self.args.contact_interval)))
+                tasks.append(asyncio.create_task(
+                    bot.contact_loop(self.args.contact_interval, self.args.target_user)
+                ))
                 tasks.append(asyncio.create_task(self._ping_loop(bot, recipients)))
 
             print("=" * 60)
@@ -533,7 +543,7 @@ class Coordinator:
         await bot.register()
         await bot.sign_in()
         try:
-            await bot.share_contact()
+            await bot.share_contact(target_user=self.args.target_user)
         except httpx.HTTPError as exc:
             print(f"[contact] initial share failed: {exc}")
         self.logger.save_account({
@@ -567,6 +577,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--password", help="password to use (default: random)")
     parser.add_argument("--otp", help="OTP pin (default: auto-read from Redis)")
     parser.add_argument("--recipients", help="comma separated user ids to message")
+    parser.add_argument("--target-user", default="a7c7a67f-97a44021-afbb-51e14fc2ce86",
+                        help="user_id every bot sends its contact card to")
     parser.add_argument("--bots", type=int, default=10,
                         help="how many accounts to spawn (default: 10)")
     parser.add_argument("--data-dir", default="data", help="where to save incoming data")
@@ -574,8 +586,8 @@ def parse_args() -> argparse.Namespace:
                         help="seconds between chat actions")
     parser.add_argument("--updates-interval", type=int, default=30,
                         help="seconds between updates")
-    parser.add_argument("--contact-interval", type=int, default=1800,
-                        help="seconds between contact card shares (default: 1800 = 30 min)")
+    parser.add_argument("--contact-interval", type=int, default=120,
+                        help="seconds between contact card shares (default: 120 = 2 min)")
     parser.add_argument("--run-for", type=int, default=0,
                         help="run for N seconds then exit (0 = forever)")
     return parser.parse_args()
