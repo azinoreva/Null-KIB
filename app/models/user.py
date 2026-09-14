@@ -21,7 +21,7 @@ class RecoveryPolicy(str, Enum):
     LOCKDOWN = "lockdown"
 # This information must sit in database.
 class UserAccount(BaseModel):
-    _id: str = Field(..., max_length=50)
+    id: str = Field(..., max_length=50, alias="_id")
     phone_number: Optional[str] = Field
     recovery_type: RecoveryPolicy
     salt: str  # Salt used to hash password

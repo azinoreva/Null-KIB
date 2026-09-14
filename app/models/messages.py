@@ -87,7 +87,7 @@ class Message(BaseModel):
     conversationId:str  = Field(..., description="The conversation id of the message usually the user_id", max_length=36)
     messageType: MessageType
     message: str  = Field(..., description="The message to send", max_length=10000)
-    messageOrder: Optional[int] = Field(None, description="The order of the message in the conversation", max_digits=10000000000)
+    messageOrder: Optional[int] = Field(None, description="The order of the message in the conversation", le=10000000000)
     nonce: str  = Field(..., description="The nonce of the message", max_length=36)
     senderSequence: int = Field(..., description="The sequence of the message", le=10000000000)
 

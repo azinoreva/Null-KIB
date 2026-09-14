@@ -12,7 +12,7 @@ from redis.asyncio import Redis
 import json
 
 
-router = APIRouter()
+router = APIRouter(prefix="/connections", tags=["connections"])
 
 class Contact(BaseModel):
     """A contact to send to another user"""
@@ -26,7 +26,7 @@ class Contact(BaseModel):
 
 @router.post("/send_contact")
 async def send_contact(
-    contact: str,
+    contact: Contact,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client)
 ):
@@ -34,7 +34,7 @@ async def send_contact(
     key = str(uuid4())
     user_id = user["sub"]
     contact_data = {
-        **contact,
+        **contact.model_dump(),
         "contact_id": user_id,
         "server_id": settings.server_id
     }
@@ -42,7 +42,6 @@ async def send_contact(
     already_saved = await redis.get(f"contact{user_id}")
     if already_saved:
         # Return the url for getting the contact
-        await redis.get(already_saved)
         return {"url": f"https://null.app/{settings.server_id}/c/{already_saved}"}
     # Save it if it was not there.
     await redis.set(key, json.dumps(contact_data), ex=600)
@@ -51,3 +50,14 @@ async def send_contact(
     return {"url": f"https://null.app/{settings.server_id}/c/{key}"}
 
 
+@router.post("/get_contact")
+async def get_contact(
+    contact_key: str,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client)
+):
+    "Get a contact from another user"
+    contact = await redis.get(contact_key)
+    if contact:
+        return json.loads(contact)
+    return {"error": "Contact not found"}
