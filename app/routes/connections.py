@@ -1,8 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from typing import Optional
-import json
-import secrets
+import secrets, string, json
 
 from app.utility.auth import require_jwe_auth
 from app.utility.config import settings
@@ -46,7 +45,7 @@ class SendContactRequest(BaseModel):
 
 
 class ContactKey(BaseModel):
-    contact_key: str = Field(..., min_length=8, max_length=64)
+    contact_key: str = Field(..., min_length=10, max_length=11)
 
 
 # ---- Redis key helpers ------------------------------------------------------
@@ -130,7 +129,7 @@ async def send_contact(
         # Stale pointer; clean up and continue to create a new link.
         await redis.delete(_owner_key(user_id))
 
-    key = secrets.token_urlsafe(16)  # ~128 bits of entropy
+    key = "-".join("".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(n)) for n in (4, 5))
     contact_data = {
         **payload.contact.model_dump(),
         "contact_id": user_id,
@@ -150,6 +149,7 @@ async def send_contact(
         "url": f"https://null.app/{settings.server_id}/c/{key}",
         "expires_in": payload.expires_in,
         "one_time": payload.one_time,
+        "contact_key": key
     }
 
 
@@ -182,3 +182,47 @@ async def get_contact(
     # Legitimate fetch — reset the failure counter.
     await _clear_failures(redis, user_id)
     return json.loads(raw)
+
+class SavingDetailsRebound(Contact):
+    contact_key: str = Field(..., max_length=11)
+@router.post("/send_contact_rebound")
+async def send_contact_rebound(
+    payload: SavingDetailsRebound,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """in this route the user instantly creates this upon recieving to shares his own contact information to the other user """
+    user_id = user["sub"]
+    contact_data = {
+                **payload.contact.model_dump(),
+                "contact_id": user_id,
+                "server_id": settings.server_id,
+            }
+        
+    pipe = redis.pipeline()
+    pipe.set(_data_key(payload.contact_key), json.dumps(contact_data), ex=60)
+    pipe.set(_one_time_key(payload.contact_key), "1", ex=60)
+    await pipe.execute()
+    return {"message": "Contact saved successfully"}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    # IN this route you a user checks if any contact information was left for him. 
+    # If the contact information was left, the user will be able to see it.
+
