@@ -125,6 +125,7 @@ async def send_contact(
                 "url": f"https://null.app/{settings.server_id}/c/{existing}",
                 "expires_in": ttl,
                 "one_time": False,
+                "contact_key": existing
             }
         # Stale pointer; clean up and continue to create a new link.
         await redis.delete(_owner_key(user_id))
