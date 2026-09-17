@@ -98,6 +98,30 @@ class Categories(str, Enum):
     history = "history"
 
 
+class Annotations(BaseModel):
+    category: Categories
+    score: float
+    
+
+"""
+Now we said each post would have one of the above enums and then have a scoring. 
+So if it is related to it the scoring would show. So what it does is to read 
+the post then for any of the list of.
+So for it to be precise what we do is send in 3 requests for each post
+The first request is to send the 5 overview and ask it to return only a single number which represents 
+the 9 areas of the enums. Any number it picks we then send in the list for that one. Now if it picks more than one,
+we send both list and then it should put percentage to each
+then send the percentage actually in decimals.
+the category with the highest number is now used to change the category of the post.
+So we need category and numbers. 
+"""
+class SentAnnotations(BaseModel):
+    update_id: str
+    user_id:str
+    category: Categories # the chosen category that should be swapped to
+    annotations: List[Annotations]
+
+
 # So updates are public, private updates are simply messages sent to everyone on
 # updates list while global updates are not encrypted
 class Media(BaseModel):
@@ -143,6 +167,8 @@ class UpdatesResponse(BaseModel):
     text: str = Field(..., description="Not encrypted text", max_length=1000)
     expires: int
     media: Optional[Media] = Field(None, description="If the update is media, it is in here")
+    annotations: Optional[List[Annotations]]
+    annotated: bool =False
 
 
 class UpdateProgress(BaseModel):

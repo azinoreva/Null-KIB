@@ -5,7 +5,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, status
 from redis.asyncio import Redis
 
-from app.utility.auth import require_jwe_auth
+from app.utility.auth import require_jwe_auth, require_annotator_auth
 from app.utility._redis import get_redis_client
 from app.models.updates import (
     updatesModel,
@@ -16,6 +16,7 @@ from app.models.updates import (
     Comment,
     UpdatesResponse,
     UpdateProgress,
+    SentAnnotations
 )
 
 router = APIRouter(prefix="", tags=["messages"])
@@ -52,9 +53,8 @@ async def write_user_updates(
     # Save the update body.
     await redis.set(UPDATE_KEY.format(update_id=update_id), json.dumps(data), ex=expiration)
 
-    # Global index (creation order) so /get_updates can serve the whole
-    # firehose — and filter across multiple categories — with stable
-    # offset pagination.
+    # Remove till below - So asides the above which is the setting the rest below should be taken off so the annotator picks into the list
+
     await redis.rpush(ALL_UPDATES_KEY, update_id)
 
     # Index it under its category.
@@ -72,7 +72,7 @@ async def write_user_updates(
         mapping={"views": 0, "likes": 0, "follows": 0, "dislikes": 0},
     )
     await redis.expire(PROGRESS_KEY.format(update_id=update_id), expiration)
-
+    # later remove everything above to the top
     return UpdatesResponse(
         update_id=update_id,
         user_id=user_id,
@@ -82,6 +82,48 @@ async def write_user_updates(
         media=data["media"] if data["media"] else None,
     )
 
+@router.post("/annotation")
+async def add_annotations(
+    payload: SentAnnotations,
+    annotator: dict= Depends(require_annotator_auth),
+    redis: Redis=Depends(get_redis_client)
+):
+    # Check for the update_id
+    # Pull it out_edit it and return it back
+
+    update = await redis.get(UPDATE_KEY.format(update_id=payload.update_id))
+    doc_raw = json.loads(update)
+
+    # edit the category and the annotations
+
+    doc_raw.category = payload.category
+    edited_doc= {
+        **doc_raw,
+        "annotated": True,
+        "annotations":payload.annotations
+    }
+    pipe=redis.pipeline()
+    pipe.delete(UPDATE_KEY.format(update_id=payload.update_id))
+    pipe.set(UPDATE_KEY.format(update_id=payload.update_id), json.dumps(edited_doc), ex=expiration)
+    pipe.rpush(ALL_UPDATES_KEY, payload.update_id)
+    pipe.rpush(CATEGORY_KEY.format(category=payload["category"]), payload.update_id)
+
+    # Index it under its hashtag.
+    pipe.rpush(HASHTAG_KEY.format(hashtag=doc_raw["hashtag"]), payload.update_id)
+
+    # Track it against the author so it can be looked up by user id.
+    pipe.sadd(USER_KEY.format(user_id=payload.user_id), payload.update_id)
+
+    # Seed a progress counter so /check_update_progress always has something to read.
+    pipe.hset(
+        PROGRESS_KEY.format(update_id=payload.update_id),
+        mapping={"views": 0, "likes": 0, "follows": 0, "dislikes": 0},
+    )
+    pipe.expire(PROGRESS_KEY.format(update_id=payload.update_id), expiration)
+
+    await pipe.execute()
+
+    return {"message": "Updated"}
 
 @router.post("/get_updates")
 async def get_updates(

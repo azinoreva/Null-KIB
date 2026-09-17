@@ -35,6 +35,18 @@ def create_access_token(user_id: str, expires_minutes: int ) -> str:
 	token = jwt.encode(payload, secret, algorithm="HS256")
 	return token
 
+def create_annotator_token(annotator_id: str, expires_minutes: int ) -> str:
+	exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
+	secret = _get_jws_secret()
+	payload: dict[str, Any] = {
+		"sub": annotator_id,
+		"iat": int(time.time()),
+		"exp": int(time.time()) + (exp_minutes * 60),
+		"type": "annotator"
+	}
+	token = jwt.encode(payload, secret, algorithm="HS256")
+	return token
+
 async def verify_access_token(
 	token: str
 ) -> dict[str, Any]:
@@ -76,6 +88,32 @@ async def require_jwe_auth(request: Request,
 			detail="Missing bearer token",
 		)
 	payload = await verify_access_token(token)
+	request.state.user_id = payload.get("sub")
+
+	return payload
+
+
+async def require_annotator_auth(request: Request,
+	credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> dict[str, Any]:
+	if not credentials or not credentials.credentials:
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Missing bearer token",
+		)
+	token = credentials.credentials.strip()
+	if not token:
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Missing bearer token",
+		)
+	
+	payload = await verify_access_token(token)
+	if payload.get("type") != "annotator":
+		raise HTTPException(
+			status_code=status.HTTP_401_UNAUTHORIZED,
+			detail="Wrong token type"
+		)
 	request.state.user_id = payload.get("sub")
 
 	return payload
@@ -138,17 +176,7 @@ async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]
 		"salt_version": salt_version,
 	}
 
-# async def contains_token(
-# 		request: Request, 
-# 		credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
-# 		):
-# 	if not credentials or not credentials.credentials:
-# 		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-# 	token = credentials.credentials.strip()
-# 	if not token:
-# 		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-# 	return token
-	
+
 
 async def decrypt_token(token: str, password: str) -> dict:
 	"""

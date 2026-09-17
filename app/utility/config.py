@@ -32,4 +32,5 @@ class Settings:
 	annotator_password: str=os.getenv("ANOTATOR_PASSWORD")
       
 	hours_media_types: list[str] = field(default_factory=get_hours_media_types)
+      
 settings = Settings()
