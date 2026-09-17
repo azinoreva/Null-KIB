@@ -6,8 +6,18 @@ Creates an account with a randomly generated phone number, saves every piece of
 incoming data (API responses + SSE messages) to disk, obtains an access token,
 opens an SSE subscription, then runs random chat + update loops.
 
+Two flavours:
+  * legacy:                    plaintext chat + updates + contact-card sharing
+  * encrypted (index 0):       "bypass" a DH handshake with a pasted secret
+                               from the app's sendMyContact() (contact_key /
+                               symmetric_key / ratchet_state) — see --bypass-*
+  * encrypted (indices >= 1):  real X25519 + Ed25519 DH handshake, then
+                               ratchet-encrypted chat, initiated between pairs
+
 Usage:
     python scripts/auto_bot.py [--recipients id1,id2] [--bots 10] [--target-user <id>] [--run-for 300]
+    python scripts/auto_bot.py --bots 3 --bypass-json data/bypass_secret.json --run-for 60
+    python scripts/auto_bot.py --bots 10 --target-user <main-id> --target-public-key <b64>
 """
 
 import argparse
@@ -23,6 +33,24 @@ from pathlib import Path
 
 import httpx
 import redis.asyncio as aioredis
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from kib_crypto import (  # noqa: E402
+    CryptoState,
+    b64url_decode,
+    b64url_encode,
+    derive_shared_secret,
+    gcm_decrypt,
+    gcm_encrypt,
+    generate_ephemeral_key_pair,
+    parse_bypass_secret,
+    ratchet_initialize,
+    sign_exchange,
+    verify_exchange,
+    wire_decrypt,
+    wire_encrypt,
+)
 
 BASE_URL = os.getenv("BOT_BASE_URL", "http://127.0.0.1:8000")
 REDIS_URL = os.getenv("BOT_REDIS_URL", "redis://localhost:6379")
@@ -98,6 +126,9 @@ PRESENCE = "/api/presence"
 UPDATES = "/api/updates"
 SEND_CONTACT = "/api/connections/send_contact"
 GET_CONTACT = "/api/connections/get_contact"
+SEND_CONTACT_REBOUND = "/api/connections/send_contact_rebound"
+
+K_PROTOCOL_VERSION = 1
 
 
 def random_phone() -> str:
@@ -153,7 +184,8 @@ class AutoBot:
     """A single account that can register, sign in, stream, chat and post."""
 
     def __init__(self, http: httpx.AsyncClient, logger: IncomingLogger,
-                 phone: str, password: str, otp: str | None = None):
+                 phone: str, password: str, otp: str | None = None,
+                 crypto_dir: Path | None = None):
         self.http = http
         self.logger = logger
         self.phone = phone
@@ -169,8 +201,13 @@ class AutoBot:
         self.last_event_id = None
         self.known_senders = set()
         self.peer_ids: set = set()
-        self.public_key = "".join(random.choice(string.hexdigits) for _ in range(60))
+        self.crypto = CryptoState(crypto_dir or Path("data/crypto/bot"))
+        # conversationId -> {"dh": Future, "oknull": Future}: ephemeral waits
+        # used while a DH handshake we initiated is in flight.
+        self._pending_handshake: dict = {}
+        self.public_key = ""  # replaced by the real Ed25519 key after register
         self.contact_url = None
+        self.contact_key = None
 
     @property
     def auth_headers(self) -> dict:
@@ -244,6 +281,8 @@ class AutoBot:
             label="register",
         )
         self.user_id = created["user_id"]
+        self.crypto.ensure_identity(self.user_id)
+        self.public_key = self.crypto.public_key_b64
         return created
 
     async def _resolve_otp(self, preprocess_body: dict) -> str:
@@ -293,6 +332,8 @@ class AutoBot:
         url = body.get("url") if isinstance(body, dict) else None
         if url:
             self.contact_url = url
+        if isinstance(body, dict) and body.get("contact_key"):
+            self.contact_key = body["contact_key"]
         self.logger.log_outbox({"kind": "contact", "url": url or body,
                                 "ts": int(time.time())})
         print(f"[contact] shared card -> {url or body}")
@@ -323,31 +364,561 @@ class AutoBot:
         self.logger.log_api("POST", PRESENCE, resp.status_code, body)
         return body
 
-    async def send_message(self, recipient: str, text: str,
-                           conversation_id: str | None = None) -> None:
-        convo = conversation_id or self.conversation_for.get(
-            recipient, generate_conversation_id(recipient)
-        )
-        self.conversation_for[recipient] = convo
+    # ------------------------------------------------------------------
+    # Encrypted chat: identity, contacts, sessions, ratchet, handshake.
+    # JSON files under data/<data_dir>/crypto/bot<N>/ (not secure storage).
+    # ------------------------------------------------------------------
+
+    def _identity(self) -> dict:
+        if self.crypto.identity is None:
+            raise RuntimeError("identity not initialised for bot")
+        return self.crypto.identity
+
+    def _peer_public_key_bytes(self, user_id: str) -> bytes:
+        contact = self.crypto.contacts.get(user_id)
+        if not contact or not contact.get("public_key"):
+            raise RuntimeError(f"no identity public key on file for {user_id}")
+        return b64url_decode(contact["public_key"])
+
+    async def _send_raw_message(self, recipient: str, conversation_id: str,
+                                message_type: int, message: str,
+                                sender_sequence: int) -> None:
         payload = {
             "recipient_ids": [{"userId": recipient}],
             "messageId": str(uuid.uuid4()),
             "logicalId": str(uuid.uuid4()),
-            "conversationId": convo,
-            "messageType": 1,
-            "message": text,
+            "conversationId": conversation_id,
+            "messageType": message_type,
+            "message": message,
             "messageOrder": 0,
             "nonce": uuid.uuid4().hex,
-            "senderSequence": await self.next_sender_sequence(),
+            "senderSequence": sender_sequence,
         }
         resp = await self._post_raw(MESSAGE, payload, self.auth_headers)
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", MESSAGE, resp.status_code, body)
         resp.raise_for_status()
-        self.logger.log_outbox({"kind": "message", "recipient": recipient,
-                                "conversation_id": convo, "text": text,
-                                "ts": int(time.time())})
+        self.logger.log_outbox({
+            "kind": f"message_type_{message_type}",
+            "recipient": recipient,
+            "conversation_id": conversation_id,
+            "message": message,
+            "ts": int(time.time()),
+        })
+
+    async def send_type0(self, recipient: str, conversation_id: str,
+                         payload_obj: dict) -> None:
+        """Message type 0 (handshake / dh_exchange / confirmation)."""
+        await self._send_raw_message(
+            recipient, conversation_id, 0,
+            json.dumps(payload_obj), 0,
+        )
+
+    async def get_contact_card(self, contact_key: str) -> dict:
+        resp = await self._post_raw(
+            GET_CONTACT, {"contact_key": contact_key}, self.auth_headers
+        )
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", GET_CONTACT, resp.status_code, body)
+        resp.raise_for_status()
+        return body
+
+    def save_contact_card(self, card: dict) -> str:
+        """Persist a card (contact_id / public_key / nickname ...) locally.
+        Returns the contact's id (the conversation id for that peer)."""
+        user_id = card.get("contact_id")
+        if not user_id:
+            raise RuntimeError("contact card has no contact_id")
+        self.crypto.save_contact(user_id, {
+            "nickname": card.get("nickname"),
+            "title": card.get("title"),
+            "bio": card.get("bio"),
+            "public_key": card.get("public_key"),
+            "server_id": card.get("server_id"),
+        })
+        self.peer_ids.add(user_id)
+        return user_id
+
+    async def fetch_and_save_contact(self, contact_key: str) -> str:
+        card = await self.get_contact_card(contact_key)
+        return self.save_contact_card(card)
+
+    async def share_card_get_key(self) -> str:
+        """Share the bot's own contact card and return the contact_key.
+        The key is used by a peer to get_contact() this bot's card."""
+        await self.share_contact(target_user=self.user_id)
+        if not self.contact_key:
+            raise RuntimeError("share_contact did not return a contact_key")
+        return self.contact_key
+
+    async def send_contact_rebound(self, contact_key: str) -> None:
+        payload = {
+            "nickname": random.choice(NICKNAMES),
+            "title": random.choice(CONTACT_TITLES),
+            "bio": random.choice(CONTACT_BIOS),
+            "public_key": self.crypto.public_key_b64,
+            "avatar": "",
+            "contact_key": contact_key,
+        }
+        resp = await self._post_raw(
+            SEND_CONTACT_REBOUND, payload, self.auth_headers
+        )
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", SEND_CONTACT_REBOUND, resp.status_code, body)
+        resp.raise_for_status()
+        print(f"[crypto:bypass] rebounded card under '{contact_key}'")
+
+    def _conversation_id(self, recipient: str, conversation_id: str | None) -> str:
+        convo = conversation_id or self.conversation_for.get(
+            recipient, generate_conversation_id(recipient)
+        )
+        self.conversation_for[recipient] = convo
+        return convo
+
+    def _session_initiator(self, conversation_id: str) -> bool:
+        session = self.crypto.get_session(conversation_id) or {}
+        return bool(session.get("initiator"))
+
+    def _session_symmetric_key(self, conversation_id: str) -> bytes | None:
+        session = self.crypto.get_session(conversation_id) or {}
+        return session.get("symmetric_key")
+
+    async def send_encrypted(self, recipient: str, text: str,
+                             conversation_id: str | None = None) -> None:
+        """Ratchet-encrypt [text] and post it as a type-1 message."""
+        convo = self._conversation_id(recipient, conversation_id)
+        state = self.crypto.get_ratchet(convo)
+        if state is None:
+            symmetric_key = self._session_symmetric_key(convo)
+            if symmetric_key is None:
+                raise RuntimeError(
+                    f"no session/ratchet to encrypt for {convo} — "
+                    f"run a handshake or the bypass first"
+                )
+            state = self.crypto.establish_ratchet(
+                convo, symmetric_key, self._session_initiator(convo)
+            )
+        wire, next_state = wire_encrypt(
+            state, text, convo, await self.next_sender_sequence()
+        )
+        self.crypto.set_ratchet(convo, next_state)
+        await self._send_raw_message(
+            recipient, convo, 1, json.dumps(wire), wire["sender_sequence"]
+        )
+        print(f"[chat:e2e] -> {convo}: {text}")
+
+    async def try_decrypt_message(self, conversation_id: str,
+                                  raw_message: str) -> str:
+        wire = json.loads(raw_message)
+        state = self.crypto.get_ratchet(conversation_id)
+        if state is None:
+            raise RuntimeError(f"no ratchet for {conversation_id}")
+        skipped = self.crypto.get_skipped(conversation_id)
+        plaintext, next_state, next_skipped = wire_decrypt(
+            state, skipped, wire, conversation_id
+        )
+        self.crypto.set_ratchet(conversation_id, next_state)
+        self.crypto.set_skipped(conversation_id, next_skipped)
+        return plaintext
+
+    async def send_oknull(self, recipient: str, conversation_id: str,
+                          symmetric_key: bytes, reply: bool) -> None:
+        box = gcm_encrypt(symmetric_key, b"oknull")
+        await self.send_type0(recipient, conversation_id, {
+            "kind": "confirmation",
+            "reply": reply,
+            "nonce": b64url_encode(box["nonce"]),
+            "ciphertext": b64url_encode(box["ciphertext"]),
+            "mac": b64url_encode(box["mac"]),
+        })
+
+    def _log_session(self, peer_id: str, symmetric_key: bytes) -> None:
+        """Persist the shared symmetric key for [peer_id] to the outbox log
+        and print it, so the key actually used to chat is recoverable."""
+        encoded = b64url_encode(symmetric_key)
+        self.logger.log_outbox({
+            "kind": "session",
+            "peer": peer_id,
+            "symmetric_key": encoded,
+            "ts": int(time.time()),
+        })
+        print(f"[crypto] session symmetric_key with {peer_id}: {encoded}")
+
+    # ---- DH handshake (initiator side) ---------------------------------
+    async def start_dh_handshake(self, peer_user_id: str,
+                                 max_attempts: int = 5,
+                                 timeout: float = 15.0) -> bool:
+        """Full app-style handshake with [peer_user_id] as the initiator."""
+        contact = self.crypto.contacts.get(peer_user_id)
+        if not contact:
+            print(f"[handshake] no contact card for {peer_user_id}")
+            return False
+        peer_public_key = self._peer_public_key_bytes(peer_user_id)
+        conversation_id = peer_user_id
+        identity = self._identity()
+
+        ephemeral = generate_ephemeral_key_pair()
+        self.crypto.set_session(conversation_id, {
+            "ephemeral_private_key": b64url_encode(ephemeral["private_key"]),
+            "ephemeral_public_key": b64url_encode(ephemeral["public_key"]),
+            "status": 1,
+        })
+
+        signature = sign_exchange(
+            identity_private_key=b64url_decode(identity["private_key"]),
+            conversation_id=conversation_id,
+            local_identity_id=self.user_id,
+            peer_identity_id=peer_user_id,
+            local_identity_public_key=b64url_decode(identity["public_key"]),
+            peer_identity_public_key=peer_public_key,
+            local_ephemeral_public_key=ephemeral["public_key"],
+            peer_ephemeral_public_key=b"",
+            initiator=True,
+        )
+
+        loop = asyncio.get_running_loop()
+        pending = self._pending_handshake.setdefault(conversation_id, {
+            "dh": loop.create_future(),
+            "oknull": loop.create_future(),
+        })
+        dh_payload = {
+            "kind": "dh_exchange",
+            "ephemeral_public_key": b64url_encode(ephemeral["public_key"]),
+            "signature": b64url_encode(signature),
+        }
+
+        # --- Phase 1: exchange ephemeral keys ---
+        attempt, backoff = 0, 1.0
+        peer_ephemeral = None
+        while attempt < max_attempts:
+            attempt += 1
+            try:
+                await self.send_type0(peer_user_id, conversation_id, dh_payload)
+                peer_ephemeral = await asyncio.wait_for(
+                    pending["dh"], timeout
+                )
+                break
+            except (asyncio.TimeoutError, httpx.HTTPError):
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 10)
+        if peer_ephemeral is None:
+            raise RuntimeError(
+                f"DH key exchange with {peer_user_id} did not complete"
+            )
+
+        # Peer's signature was already verified in the inbound handler.
+        shared_secret = derive_shared_secret(
+            ephemeral["private_key"], peer_ephemeral
+        )
+        self.crypto.mark_session_established(
+            conversation_id, shared_secret, initiator=True
+        )
+        self._log_session(peer_user_id, shared_secret)
+
+        # --- Phase 2: oknull confirmation ---
+        attempt, backoff = 0, 1.0
+        confirmed = False
+        while attempt < max_attempts:
+            attempt += 1
+            try:
+                await self.send_oknull(
+                    peer_user_id, conversation_id, shared_secret, reply=False
+                )
+                await asyncio.wait_for(pending["oknull"], timeout)
+                confirmed = True
+                break
+            except (asyncio.TimeoutError, httpx.HTTPError):
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 10)
+        if not confirmed:
+            raise RuntimeError(
+                f"Oknull confirmation with {peer_user_id} did not complete"
+            )
+
+        self.crypto.establish_ratchet(conversation_id, shared_secret,
+                                      initiator=True)
+        self._pending_handshake.pop(conversation_id, None)
+        print(f"[handshake] established encrypted session with {peer_user_id}")
+        return True
+
+    # ---- DH exchange handling (responder + initiator completion) --------
+    async def _handle_dh_exchange(self, sender: str, conversation_id: str,
+                                  decoded: dict) -> None:
+        peer_ephemeral = b64url_decode(decoded["ephemeral_public_key"])
+        signature = b64url_decode(decoded["signature"])
+        identity = self._identity()
+        my_public_key = b64url_decode(identity["public_key"])
+        peer_public_key = self._peer_public_key_bytes(sender)
+
+        pending = self._pending_handshake.get(conversation_id)
+        if pending:
+            # We initiated this conversation: peer is replying.
+            session = self.crypto.get_session(conversation_id) or {}
+            my_ephemeral_private = b64url_decode(
+                session.get("ephemeral_private_key", ""))
+            my_ephemeral_public = b64url_decode(
+                session.get("ephemeral_public_key", ""))
+            if not verify_exchange(
+                public_key=peer_public_key,
+                signature=signature,
+                conversation_id=conversation_id,
+                local_identity_id=self.user_id,
+                peer_identity_id=sender,
+                local_identity_public_key=my_public_key,
+                peer_identity_public_key=peer_public_key,
+                local_ephemeral_public_key=my_ephemeral_public,
+                peer_ephemeral_public_key=peer_ephemeral,
+                peer_was_initiator=False,
+            ):
+                print(f"[handshake] dh reply sig failed from {sender}")
+                return
+            shared_secret = derive_shared_secret(
+                my_ephemeral_private, peer_ephemeral
+            )
+            self.crypto.mark_session_established(
+                conversation_id, shared_secret, initiator=True
+            )
+            if not pending["dh"].done():
+                pending["dh"].set_result(peer_ephemeral)
+            return
+
+        # We did not initiate: act as the responder.
+        existing = self.crypto.get_session(conversation_id) or {}
+        if existing.get("status") == 2:
+            print(f"[handshake] ignoring repeated dh_exchange from {sender}")
+            return
+        if not verify_exchange(
+            public_key=peer_public_key,
+            signature=signature,
+            conversation_id=conversation_id,
+            local_identity_id=self.user_id,
+            peer_identity_id=sender,
+            local_identity_public_key=my_public_key,
+            peer_identity_public_key=peer_public_key,
+            local_ephemeral_public_key=b"",
+            peer_ephemeral_public_key=peer_ephemeral,
+            peer_was_initiator=True,
+        ):
+            print(f"[handshake] dh initiator sig failed from {sender}")
+            return
+
+        ephemeral = generate_ephemeral_key_pair()
+        reply_signature = sign_exchange(
+            identity_private_key=b64url_decode(identity["private_key"]),
+            conversation_id=conversation_id,
+            local_identity_id=self.user_id,
+            peer_identity_id=sender,
+            local_identity_public_key=my_public_key,
+            peer_identity_public_key=peer_public_key,
+            local_ephemeral_public_key=ephemeral["public_key"],
+            peer_ephemeral_public_key=peer_ephemeral,
+            initiator=False,
+        )
+        shared_secret = derive_shared_secret(
+            ephemeral["private_key"], peer_ephemeral
+        )
+        self.crypto.mark_session_established(
+            conversation_id, shared_secret, initiator=False
+        )
+        self._log_session(sender, shared_secret)
+        self.crypto.establish_ratchet(conversation_id, shared_secret,
+                                      initiator=False)
+        await self.send_type0(sender, conversation_id, {
+            "kind": "dh_exchange",
+            "ephemeral_public_key": b64url_encode(ephemeral["public_key"]),
+            "signature": b64url_encode(reply_signature),
+        })
+        print(f"[handshake] replied to dh_exchange from {sender}")
+
+    async def _handle_confirmation(self, sender: str, conversation_id: str,
+                                   decoded: dict) -> None:
+        session = self.crypto.get_session(conversation_id)
+        symmetric_key = session.get("symmetric_key") if session else None
+        if symmetric_key is None:
+            return
+        try:
+            plaintext = gcm_decrypt(
+                symmetric_key,
+                b64url_decode(decoded["nonce"]),
+                b64url_decode(decoded["ciphertext"]),
+                b64url_decode(decoded["mac"]),
+            )
+        except Exception:
+            return
+        if plaintext != b"oknull":
+            return
+
+        if decoded.get("reply"):
+            pending = self._pending_handshake.get(conversation_id)
+            if pending and not pending["oknull"].done():
+                pending["oknull"].set_result(True)
+            if self.crypto.get_ratchet(conversation_id) is None:
+                self.crypto.establish_ratchet(
+                    conversation_id, symmetric_key,
+                    initiator=self._session_initiator(conversation_id),
+                )
+            return
+
+        # Init of symmetric key confirmed; as responder send the reply.
+        await self.send_oknull(
+            sender, conversation_id, symmetric_key, reply=True
+        )
+        if self.crypto.get_ratchet(conversation_id) is None:
+            self.crypto.establish_ratchet(
+                conversation_id, symmetric_key,
+                initiator=self._session_initiator(conversation_id),
+            )
+
+    # ---- Bypass: complete an invite using the app's pasted secret ------
+    async def run_bypass(self, secret: dict) -> None:
+        contact_key = secret["contact_key"]
+        symmetric_key = secret["symmetric_key"]
+        pasted_state = secret.get("ratchet_state")
+
+        peer_id = None
+        role = None
+        for candidate, candidate_role in (
+            (contact_key, "responder"),
+            (f"{contact_key}R", "initiator"),
+        ):
+            try:
+                card = await self.get_contact_card(candidate)
+            except httpx.HTTPError as exc:
+                if getattr(exc.response, "status_code", None) == 404:
+                    continue
+                raise
+            peer_id = self.save_contact_card(card)
+            role = candidate_role
+            print(f"[crypto:bypass] got contact via '{candidate}' "
+                  f"(contact_id={peer_id}) — role={role}")
+            break
+
+        if peer_id is None or role is None:
+            raise RuntimeError(
+                f"could not claim contact_key '{contact_key}' "
+                f"(nor '{contact_key}R') — is the invite still live / public key set?"
+            )
+
+        self.conversation_for[peer_id] = peer_id
+        if role == "responder":
+            await self.send_contact_rebound(f"{contact_key}R")
+
+        self.crypto.mark_session_established(
+            peer_id, symmetric_key, initiator=(role == "initiator")
+        )
+        self._log_session(peer_id, symmetric_key)
+        if role == "responder":
+            self.crypto.establish_ratchet(peer_id, symmetric_key,
+                                          initiator=False)
+        elif pasted_state is not None:
+            # As inviter use the pasted initiator state verbatim.
+            self.crypto.set_ratchet(peer_id, pasted_state)
+            self.crypto.set_skipped(peer_id, {})
+            derived = ratchet_initialize(symmetric_key, True)
+            if (derived["send"] != pasted_state["send"]
+                    or derived["receive"] != pasted_state["receive"]):
+                print("[crypto:bypass] WARNING: pasted ratchet_state does not "
+                      "match a fresh initiator derivation")
+        else:
+            self.crypto.establish_ratchet(peer_id, symmetric_key,
+                                          initiator=True)
+
+        await self.send_encrypted(
+            peer_id, "hi, this is the auto_bot on the other end of your invite",
+            conversation_id=peer_id,
+        )
+        print("[crypto:bypass] first encrypted message sent")
+
+    # ---- inbound dispatch -------------------------------------------------
+    async def dispatch_incoming(self, payload: dict) -> None:
+        """Route one inbound message (from SSE or GET /messages).
+
+        Handles handshake payloads (type 0), encrypted content (type 1) and
+        falls back to the legacy plaintext behaviour otherwise.
+        """
+        message_type = payload.get("messageType")
+        sender = payload.get("sender_id")
+        raw_message = payload.get("message") or ""
+        conversation_id = payload.get("conversation_id")
+        if not sender or not conversation_id:
+            return
+        if sender == self.user_id:
+            return
+
+        if message_type == 0:
+            try:
+                decoded = json.loads(raw_message)
+            except json.JSONDecodeError:
+                return
+            kind = decoded.get("kind")
+            if kind == "dh_exchange":
+                await self._handle_dh_exchange(sender, conversation_id, decoded)
+            elif kind == "confirmation":
+                await self._handle_confirmation(sender, conversation_id, decoded)
+            return
+
+        if message_type == 1:
+            if self.crypto.get_ratchet(conversation_id):
+                try:
+                    plaintext = await self.try_decrypt_message(
+                        conversation_id, raw_message
+                    )
+                except Exception as exc:
+                    print(f"[chat:e2e] decrypt failed from {sender}: {exc}")
+                    return
+                print(f"[chat:e2e] <- {sender}: {plaintext}")
+                if random.random() < 0.7:
+                    await self.send_encrypted(
+                        sender, random.choice(REPLIES),
+                        conversation_id=conversation_id,
+                    )
+                return
+            # A card key message from a plaintext peer? Parse it.
+            try:
+                decoded = json.loads(raw_message)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, dict) and decoded.get("kind") == "card":
+                key = decoded.get("contact_key")
+                try:
+                    await self.fetch_and_save_contact(key)
+                    print(f"[crypto] saved card from {sender} under '{key}'")
+                except Exception as exc:
+                    print(f"[crypto] card fetch failed: {exc}")
+                return
+            await self._maybe_reply_text(sender, conversation_id, raw_message)
+            return
+
+        if message_type == 22:
+            print(f"[vcard] type-22 message from {sender} (logging only)")
+            return
+
+    async def _maybe_reply_text(self, sender: str, conversation_id: str,
+                                text: str) -> None:
+        print(f"[chat] <- {sender}: {text}")
+        if random.random() < 0.7:
+            await self.send_message(
+                sender, random.choice(REPLIES),
+                conversation_id=conversation_id,
+            )
+
+    async def send_message(self, recipient: str, text: str,
+                           conversation_id: str | None = None) -> None:
+        convo = self._conversation_id(recipient, conversation_id)
+        # If an E2E session exists with this peer, encrypt automatically so the
+        # ratchet actually advances instead of echoing plaintext type-1s.
+        if self._has_session(convo):
+            await self.send_encrypted(recipient, text, conversation_id=convo)
+            return
+        await self._send_raw_message(
+            recipient, convo, 1, text, await self.next_sender_sequence()
+        )
         print(f"[chat] -> {recipient}: {text}")
+
+    def _has_session(self, conversation_id: str) -> bool:
+        session = self.crypto.get_session(conversation_id) or {}
+        return bool(session.get("symmetric_key") or
+                    self.crypto.get_ratchet(conversation_id))
 
     async def post_update(self) -> None:
         if not self.access_token:
@@ -440,12 +1011,10 @@ class AutoBot:
     async def _process_inbound(self) -> None:
         while not self.inbound.empty():
             msg = self.inbound.get_nowait()
-            if msg.get("messageType") in (0, 1, 5, 7, 12):
-                reply_text = random.choice(REPLIES)
-                await self.send_message(
-                    msg["sender_id"], reply_text,
-                    conversation_id=msg.get("conversation_id"),
-                )
+            try:
+                await self.dispatch_incoming(msg)
+            except Exception as exc:
+                print(f"[chat] inbound error: {exc}")
 
     async def _process_inbox(self) -> None:
         for message in await self.pull_inbox():
@@ -457,12 +1026,10 @@ class AutoBot:
             sender = message.get("sender_id")
             if not sender:
                 continue
-            self.known_senders.add(sender)
-            reply_text = random.choice(REPLIES)
-            await self.send_message(
-                sender, reply_text,
-                conversation_id=message.get("conversation_id"),
-            )
+            try:
+                await self.dispatch_incoming(message)
+            except Exception as exc:
+                print(f"[chat] inbox error: {exc}")
 
     async def random_ping(self, recipients: list) -> None:
         candidates = set(recipients) | set(self.known_senders) | set(self.peer_ids)
@@ -484,11 +1051,67 @@ class AutoBot:
                 print(f"[updates] error: {exc}")
             await asyncio.sleep(interval)
 
+    async def main_connect_loop(self, main_id: str, interval: int) -> None:
+        """Keep an E2E session alive with the main account.
+
+        While no session/ratchet exists it keeps sending dh_exchange requests
+        to [main_id]. Once established it periodically sends an encrypted ping
+        so the ratchet keeps advancing.
+        """
+        while True:
+            try:
+                ratchet = self.crypto.get_ratchet(main_id)
+                session = self.crypto.get_session(main_id) or {}
+                if session.get("status") == 2 and ratchet is not None:
+                    await self.send_encrypted(
+                        main_id, random.choice(REPLIES),
+                        conversation_id=main_id,
+                    )
+                    print(f"[main] encrypted ping sent to {main_id}")
+                else:
+                    connected = await self.start_dh_handshake(main_id)
+                    if connected:
+                        print(f"[main] E2E session established with {main_id}")
+            except Exception as exc:
+                print(f"[main] connect error: {exc}")
+            await asyncio.sleep(interval)
+
 
 class Coordinator:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.logger = IncomingLogger(Path(args.data_dir))
+        self.bypass_secret = None
+        if args.bots and args.bots >= 1 and not args.no_bypass:
+            self.bypass_secret = self._load_bypass(args)
+
+    @staticmethod
+    def _load_bypass(args: argparse.Namespace) -> dict | None:
+        if args.bypass_json:
+            try:
+                raw = json.loads(Path(args.bypass_json).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise SystemExit(f"could not read --bypass-json: {exc}")
+            secret = parse_bypass_secret(raw)
+            print("[bypass] loaded secret from --bypass-json "
+                  f"(contact_key={secret['contact_key']})")
+            return secret
+        if args.bypass_contact_key:
+            symmetric = args.bypass_symmetric_key
+            if not symmetric:
+                raise SystemExit("--bypass-contact-key requires --bypass-symmetric-key "
+                                 "(and optionally --bypass-ratchet-state)")
+            secret = {
+                "contact_key": args.bypass_contact_key,
+                "symmetric_key": symmetric,
+                "ratchet_state": None,
+            }
+            if args.bypass_ratchet_state:
+                secret["ratchet_state"] = json.loads(
+                    Path(args.bypass_ratchet_state).read_text(encoding="utf-8")
+                )
+            return parse_bypass_secret(secret)
+        return None
 
     async def run(self) -> None:
         async with httpx.AsyncClient(timeout=30) as http:
@@ -512,6 +1135,48 @@ class Coordinator:
                     bot.contact_loop(self.args.contact_interval, self.args.target_user)
                 ))
                 tasks.append(asyncio.create_task(self._ping_loop(bot, recipients)))
+
+            main_id = self.args.target_user
+            main_pk = self.args.target_public_key
+            if main_pk:
+                print(f"[main] wiring every bot to E2E main account "
+                      f"{main_id} (public key {main_pk[:16]}...)")
+                for bot in bots:
+                    bot.crypto.save_contact(main_id, {
+                        "nickname": "main",
+                        "title": "main account",
+                        "bio": "",
+                        "public_key": main_pk,
+                        "server_id": "",
+                    })
+                    bot.peer_ids.add(main_id)
+                    bot.conversation_for[main_id] = main_id
+                    tasks.append(asyncio.create_task(
+                        bot.main_connect_loop(main_id, self.args.main_connect_interval)
+                    ))
+
+            await asyncio.sleep(3)  # let SSE subscriptions stabilise
+
+            if self.args.handshake and len(bots) >= 3:
+                print("[handshake] exchanging cards + starting DH handshakes between "
+                      "bot 1..N pairs")
+                handshake_tasks = []
+                for i in range(1, len(bots) - 1, 2):
+                    initiator = bots[i]
+                    responder = bots[i + 1]
+                    try:
+                        initiator_key = await initiator.share_card_get_key()
+                        responder_key = await responder.share_card_get_key()
+                        await initiator.fetch_and_save_contact(responder_key)
+                        await responder.fetch_and_save_contact(initiator_key)
+                        handshake_tasks.append(asyncio.create_task(
+                            initiator.start_dh_handshake(responder.user_id)
+                        ))
+                    except Exception as exc:
+                        print(f"[handshake] pair setup failed: {exc}")
+                if handshake_tasks:
+                    await asyncio.gather(*handshake_tasks,
+                                         return_exceptions=True)
 
             print("=" * 60)
             for bot in bots:
@@ -539,13 +1204,23 @@ class Coordinator:
         phone = self.args.phone if index == 0 and self.args.phone else random_phone()
         password = self.args.password if index == 0 and self.args.password else random_password()
         otp = self.args.otp if index == 0 else None
-        bot = AutoBot(http, self.logger, phone, password, otp=otp)
+        crypto_dir = Path(self.args.data_dir) / "crypto" / f"bot{index}"
+        bot = AutoBot(http, self.logger, phone, password, otp=otp,
+                      crypto_dir=crypto_dir)
         await bot.register()
         await bot.sign_in()
         try:
             await bot.share_contact(target_user=self.args.target_user)
         except httpx.HTTPError as exc:
             print(f"[contact] initial share failed: {exc}")
+
+        if index == 0 and self.bypass_secret and not self.args.no_bypass:
+            print("[bypass] running the invite-claim bypass on bot 0 ...")
+            try:
+                await bot.run_bypass(self.bypass_secret)
+            except Exception as exc:
+                print(f"[bypass] failed: {exc}")
+
         self.logger.save_account({
             "index": index,
             "phone": bot.phone,
@@ -553,8 +1228,10 @@ class Coordinator:
             "user_id": bot.user_id,
             "public_key": bot.public_key,
             "contact_url": bot.contact_url,
+            "contact_key": bot.contact_key,
             "access_token": bot.access_token,
             "refresh_token": bot.refresh_token,
+            "crypto_dir": str(crypto_dir),
             "ts": int(time.time()),
         })
         print(f"[bot {index}] account ready: phone={bot.phone} user_id={bot.user_id}")
@@ -579,6 +1256,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--recipients", help="comma separated user ids to message")
     parser.add_argument("--target-user", default="a7c7a67f-97a44021-afbb-51e14fc2ce86",
                         help="user_id every bot sends its contact card to")
+    parser.add_argument("--target-public-key",
+                        help="Ed25519 public key (urlsafe base64) of --target-user, "
+                             "the main account; when set every bot does an E2E "
+                             "handshake + encrypted chat with it")
+    parser.add_argument("--main-connect-interval", type=int, default=60,
+                        help="seconds between main-account E2E connect/ping attempts")
     parser.add_argument("--bots", type=int, default=10,
                         help="how many accounts to spawn (default: 10)")
     parser.add_argument("--data-dir", default="data", help="where to save incoming data")
@@ -590,6 +1273,20 @@ def parse_args() -> argparse.Namespace:
                         help="seconds between contact card shares (default: 120 = 2 min)")
     parser.add_argument("--run-for", type=int, default=0,
                         help="run for N seconds then exit (0 = forever)")
+    parser.add_argument("--no-bypass", action="store_true",
+                        help="skip the invite-claim bypass on bot 0")
+    parser.add_argument("--bypass-json",
+                        help="JSON file with the pasted app secret "
+                             "(contact_key / symmetric_key / ratchet_state)")
+    parser.add_argument("--bypass-contact-key",
+                        help="contact_key for the bypass (needs "
+                             "--bypass-symmetric-key)")
+    parser.add_argument("--bypass-symmetric-key",
+                        help="symmetric_key for the bypass (base64)")
+    parser.add_argument("--bypass-ratchet-state",
+                        help="optional JSON file with the pasted ratchet_state")
+    parser.add_argument("--handshake", action="store_true",
+                        help="run real DH handshakes between bot pairs (1..N)")
     return parser.parse_args()
 
 

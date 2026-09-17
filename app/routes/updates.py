@@ -26,6 +26,7 @@ expiration = int(os.getenv("UPDATE_EXPIRATION", str(60 * 60 * 24 * 7)))
 # How long a comment "extends" a post's life for, and the redis key prefixes
 # used throughout this module.
 UPDATE_KEY = "update:{update_id}"
+ALL_UPDATES_KEY = "updates:all"
 CATEGORY_KEY = "updates:{category}"
 HASHTAG_KEY = "updates:hashtag:{hashtag}"
 USER_KEY = "updates:user:{user_id}"
@@ -50,6 +51,11 @@ async def write_user_updates(
 
     # Save the update body.
     await redis.set(UPDATE_KEY.format(update_id=update_id), json.dumps(data), ex=expiration)
+
+    # Global index (creation order) so /get_updates can serve the whole
+    # firehose — and filter across multiple categories — with stable
+    # offset pagination.
+    await redis.rpush(ALL_UPDATES_KEY, update_id)
 
     # Index it under its category.
     await redis.rpush(CATEGORY_KEY.format(category=data["category"]), update_id)
@@ -106,6 +112,16 @@ async def get_updates(
         ids = await redis.lrange(CATEGORY_KEY.format(category=request.category), before, stop)
         updates.extend(await _fetch(ids))
 
+    elif request.categories:
+        # Several categories were selected in the user's feed preferences. Walk
+        # the global index so ordering and offset pagination stay consistent
+        # across the merged set, then keep only the matching docs.
+        wanted = {c.value for c in request.categories}
+        all_ids = await redis.lrange(ALL_UPDATES_KEY, 0, -1)
+        docs = await _fetch(all_ids)
+        matched = [doc for doc in docs if doc.get("category") in wanted]
+        updates.extend(matched[before : before + limit])
+
     elif request.hashtags:
         for hashtag in request.hashtags:
             ids = await redis.lrange(HASHTAG_KEY.format(hashtag=hashtag), before, stop)
@@ -117,6 +133,12 @@ async def get_updates(
             ids = await redis.smembers(USER_KEY.format(user_id=user_id))
             ids = list(ids)[before : before + limit]
             updates.extend(await _fetch(ids))
+
+    else:
+        # No filter at all (e.g. the user has no feed tags selected): return
+        # the whole firehose from the global index.
+        ids = await redis.lrange(ALL_UPDATES_KEY, before, stop)
+        updates.extend(await _fetch(ids))
 
     return updates
 

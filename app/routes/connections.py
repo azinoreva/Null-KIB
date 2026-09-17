@@ -12,7 +12,7 @@ from redis.asyncio import Redis
 router = APIRouter(prefix="/connections", tags=["connections"])
 
 # ---- Tunables ---------------------------------------------------------------
-MIN_EXPIRY_SECONDS       = 60
+MIN_EXPIRY_SECONDS       = 600            # 10 minutes
 MAX_EXPIRY_SECONDS       = 48 * 60 * 60   # 48 hours
 DEFAULT_EXPIRY_SECONDS   = 10 * 60        # preserves previous 10-minute default
 MAX_BRUTE_FORCE_DELAY    = 3600           # cap lockout at 1 hour

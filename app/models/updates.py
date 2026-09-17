@@ -116,7 +116,8 @@ class updatesModel(BaseModel):
 
 class RequestUpdates(BaseModel):
     user_ids: Optional[List[str]] = Field(None, description="The user IDs to retrieve updates for, this is for people who want to see updates from specific people only and not everyone", max_length=100)
-    category: Optional[Categories] = Field(None)
+    category: Optional[Categories] = Field(None, description="A single category to filter by")
+    categories: Optional[List[Categories]] = Field(None, max_length=50, description="Multiple categories to filter by (used by the feed-control preferences). Omit all filters to get every update.")
     hashtags: Optional[List[Annotated[str, Field(max_length=20)]]] = Field(None, max_length = 10)
     before: Optional[int] = Field(default=0, description="The timestamp before which to retrieve updates", le = 500)
     limit: int = Field(default=20, le=500)

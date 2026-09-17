@@ -4,7 +4,7 @@ from enum import Enum
 
 
 class Server(BaseModel):
-    serverId: int
+    serverId: str
     serverName: str
     mediaUrl: str
     mediaSizeLimit: int
@@ -17,7 +17,7 @@ class Server(BaseModel):
         orm_mode = True
         schema_extra = {
             "example": {
-                "serverId": 1,
+                "serverId": "server_1",
                 "serverName": "Test Server",
                 "mediaUrl": "http://localhost:8000/media",
                 "mediaSizeLimit": 200000,

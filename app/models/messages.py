@@ -74,7 +74,7 @@ class MessageEmit(BaseModel):
     nonce: str
     timestamp: int
     protocolVersion: int
-    serverId: int
+    serverId: str
     senderSequence:int
 
 
