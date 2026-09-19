@@ -456,3 +456,8 @@ async def invitation_count(
     
     return InvitationsLeft(remaining=int(remaining_invite), next_reset=time_exp)
 
+
+
+
+# Later add this: Sign a user_data and that is what they would use as they trasverse other servers.
+# Make one more route where 2 users would submit their servers list and commonality would be shown. so that messages can flow through these other servers. then in the app add a table for server list so that messages can hop across multiple servers if one is down.

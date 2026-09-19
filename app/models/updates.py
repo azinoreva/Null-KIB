@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional, List, Annotated
+from typing import Optional, List, Annotated, Literal
 from enum import Enum
 
 class Categories(str, Enum):
@@ -103,23 +103,44 @@ class Annotations(BaseModel):
     score: float
     
 
-"""
-Now we said each post would have one of the above enums and then have a scoring. 
-So if it is related to it the scoring would show. So what it does is to read 
-the post then for any of the list of.
-So for it to be precise what we do is send in 3 requests for each post
-The first request is to send the 5 overview and ask it to return only a single number which represents 
-the 9 areas of the enums. Any number it picks we then send in the list for that one. Now if it picks more than one,
-we send both list and then it should put percentage to each
-then send the percentage actually in decimals.
-the category with the highest number is now used to change the category of the post.
-So we need category and numbers. 
-"""
+class Subcategory(BaseModel):
+    name: str
+    intensity_percent: int = Field(ge=0, le=100)
+
+
+class Flag(BaseModel):
+    name: str
+    intensity_percent: int = Field(ge=0, le=100)
+    severity_percent: int = Field(ge=0, le=100)
+    subcategories: List[Subcategory]
+
+
+class ContentContext(BaseModel):
+    stance: Literal[
+        "endorsed",
+        "quoted",
+        "condemned",
+        "educational",
+        "fictional",
+        "descriptive",
+        "unclear"
+    ]
+
+
+class ContentSafetyAnnotation(BaseModel):
+    schema_version: Literal["1.0"]
+    flags: List[Flag]
+    context: ContentContext
+
 class SentAnnotations(BaseModel):
     update_id: str
     user_id:str
     category: Categories # the chosen category that should be swapped to
-    annotations: List[Annotations]
+    annotations: List[Annotations] 
+
+
+class AcknowledgeUpdate(BaseModel):
+    update_id: str = Field(..., max_length=40)
 
 
 # So updates are public, private updates are simply messages sent to everyone on
@@ -169,6 +190,7 @@ class UpdatesResponse(BaseModel):
     media: Optional[Media] = Field(None, description="If the update is media, it is in here")
     annotations: Optional[List[Annotations]]
     annotated: bool =False
+    
 
 
 class UpdateProgress(BaseModel):

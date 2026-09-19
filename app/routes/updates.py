@@ -1,9 +1,12 @@
 import os
 import json
+from typing import AsyncGenerator
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
+from redis.exceptions import ResponseError
 
 from app.utility.auth import require_jwe_auth, require_annotator_auth
 from app.utility._redis import get_redis_client
@@ -16,7 +19,8 @@ from app.models.updates import (
     Comment,
     UpdatesResponse,
     UpdateProgress,
-    SentAnnotations
+    SentAnnotations,
+    AcknowledgeUpdate,
 )
 
 router = APIRouter(prefix="", tags=["messages"])
@@ -35,6 +39,8 @@ COMMENTS_KEY = "comments:{update_id}"
 COMMENT_KEY = "comment:{comment_id}"
 PROGRESS_KEY = "progress:{update_id}"
 VIEWED_KEY = "viewed:{update_id}:{user_id}"
+ANNOTATOR_STREAM_KEY = "updates:annotator"
+ANNOTATOR_GROUP = "annotators"
 
 
 @router.post("/updates", response_model=UpdatesResponse)
@@ -51,28 +57,12 @@ async def write_user_updates(
     data = updates.dict()
 
     # Save the update body.
-    await redis.set(UPDATE_KEY.format(update_id=update_id), json.dumps(data), ex=expiration)
+    pipe = redis.pipeline()
+    pipe.set(UPDATE_KEY.format(update_id=update_id), json.dumps(data), ex=expiration)
+    pipe.xadd(ANNOTATOR_STREAM_KEY, {"update_id": update_id})
+    await pipe.execute()
 
-    # Remove till below - So asides the above which is the setting the rest below should be taken off so the annotator picks into the list
-
-    await redis.rpush(ALL_UPDATES_KEY, update_id)
-
-    # Index it under its category.
-    await redis.rpush(CATEGORY_KEY.format(category=data["category"]), update_id)
-
-    # Index it under its hashtag.
-    await redis.rpush(HASHTAG_KEY.format(hashtag=data["hashtag"]), update_id)
-
-    # Track it against the author so it can be looked up by user id.
-    await redis.sadd(USER_KEY.format(user_id=user_id), update_id)
-
-    # Seed a progress counter so /check_update_progress always has something to read.
-    await redis.hset(
-        PROGRESS_KEY.format(update_id=update_id),
-        mapping={"views": 0, "likes": 0, "follows": 0, "dislikes": 0},
-    )
-    await redis.expire(PROGRESS_KEY.format(update_id=update_id), expiration)
-    # later remove everything above to the top
+   
     return UpdatesResponse(
         update_id=update_id,
         user_id=user_id,
@@ -81,6 +71,103 @@ async def write_user_updates(
         expires=expiration,
         media=data["media"] if data["media"] else None,
     )
+
+
+async def _ensure_annotator_group(redis: Redis) -> None:
+    try:
+        await redis.xgroup_create(
+            ANNOTATOR_STREAM_KEY,
+            ANNOTATOR_GROUP,
+            id="0-0",
+            mkstream=True,
+        )
+    except ResponseError as exc:
+        if "BUSYGROUP" not in str(exc):
+            raise
+
+
+@router.get("/updates/subscribe")
+async def subscribe_updates(
+    request: Request,
+    annotator: dict = Depends(require_annotator_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    await _ensure_annotator_group(redis)
+    consumer = annotator["sub"]
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        pending_cursor = "0-0"
+        while not await request.is_disconnected():
+            if pending_cursor != ">":
+                pending = await redis.xreadgroup(
+                    ANNOTATOR_GROUP,
+                    consumer,
+                    {ANNOTATOR_STREAM_KEY: pending_cursor},
+                    count=20,
+                )
+                entries = pending
+                pending_cursor = ">"
+            else:
+                entries = await redis.xreadgroup(
+                    ANNOTATOR_GROUP,
+                    consumer,
+                    {ANNOTATOR_STREAM_KEY: ">"},
+                    count=20,
+                    block=15000,
+                )
+            if not entries:
+                yield ": keepalive\n\n"
+                continue
+
+            for _, stream_entries in entries:
+                for stream_id, fields in stream_entries:
+                    update_id = fields["update_id"]
+                    raw = await redis.get(UPDATE_KEY.format(update_id=update_id))
+                    if raw is None:
+                        await redis.xack(ANNOTATOR_STREAM_KEY, ANNOTATOR_GROUP, stream_id)
+                        await redis.xdel(ANNOTATOR_STREAM_KEY, stream_id)
+                        continue
+
+                    payload = json.loads(raw)
+                    payload["update_id"] = update_id
+                    yield (
+                        f"id: {stream_id}\n"
+                        f"event: update\n"
+                        f"data: {json.dumps(payload)}\n\n"
+                    )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/updates/ack")
+async def acknowledge_update(
+    payload: AcknowledgeUpdate,
+    annotator: dict = Depends(require_annotator_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    stream_entries = await redis.xrange(ANNOTATOR_STREAM_KEY, min="-", max="+")
+    stream_id = next(
+        (
+            entry_id
+            for entry_id, fields in stream_entries
+            if fields.get("update_id") == payload.update_id
+        ),
+        None,
+    )
+    if stream_id is None:
+        return {"acknowledged": False}
+
+    await redis.xack(ANNOTATOR_STREAM_KEY, ANNOTATOR_GROUP, stream_id)
+    await redis.xdel(ANNOTATOR_STREAM_KEY, stream_id)
+    return {"acknowledged": True, "update_id": payload.update_id}
 
 @router.post("/annotation")
 async def add_annotations(
@@ -124,6 +211,8 @@ async def add_annotations(
     await pipe.execute()
 
     return {"message": "Updated"}
+
+
 
 @router.post("/get_updates")
 async def get_updates(
