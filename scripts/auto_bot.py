@@ -278,6 +278,10 @@ MESSAGE = "/api/message"
 MESSAGES = "/api/messages"
 PRESENCE = "/api/presence"
 UPDATES = "/api/updates"
+GET_UPDATES = "/api/get_updates"
+MARK_UPDATE_READ = "/api/mark_update_read"
+CHECK_UPDATE_PROGRESS = "/api/check_update_progress"
+COMMENT_TO_POST = "/api/comment_to_post"
 SEND_CONTACT = "/api/connections/send_contact"
 GET_CONTACT = "/api/connections/get_contact"
 SEND_CONTACT_REBOUND = "/api/connections/send_contact_rebound"
@@ -349,6 +353,7 @@ class AutoBot:
         self.access_token = None
         self.refresh_token = None
         self.seen_messages = set()
+        self.seen_updates = set()
         self.conversation_for = {}
         self.sender_sequence = 0
         self.inbound: asyncio.Queue = asyncio.Queue()
@@ -1047,6 +1052,10 @@ class AutoBot:
             print(f"[vcard] type-22 message from {sender} (logging only)")
             return
 
+        if message_type == 37:
+            print(f"[updates] type-37 update message from {sender} (logging only)")
+            return
+
     async def _maybe_reply_text(self, sender: str, conversation_id: str,
                                 text: str) -> None:
         print(f"[chat] <- {sender}: {text}")
@@ -1083,13 +1092,86 @@ class AutoBot:
             "category": random.choice(CATEGORIES),
             "hashtag": random.choice(HASHTAGS),
         }
-        resp = await self._post_raw(UPDATES, payload, self.auth_headers)
-        body = self._json_or_raw(resp)
-        self.logger.log_api("POST", UPDATES, resp.status_code, body)
+        # Occasionally attach media so the media field of the updates
+        # return document gets exercised too.
+        if random.random() < 0.15:
+            payload["media"] = {
+                "media_url": f"https://null.app/media/{uuid.uuid4().hex}.jpg",
+                "media_type": random.choice(["image", "video", "audio"]),
+                "media_description": "random bot media",
+            }
+        body = await self._post(UPDATES, payload, self.auth_headers, label="updates")
         self.logger.log_outbox({"kind": "update", **body,
                                 "ts": int(time.time())})
-        print(f"[updates] posted -> {payload['category']} #{payload['hashtag']}")
+        print(f"[updates] posted -> {body.get('update_id')} "
+              f"{payload['category']} #{payload['hashtag']}")
+
+    async def fetch_updates(self, categories: list | None = None,
+                            limit: int = 20) -> list:
+        payload = {"limit": limit}
+        if categories:
+            payload["categories"] = categories
+        resp = await self._post_raw(GET_UPDATES, payload, self.auth_headers)
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", GET_UPDATES, resp.status_code, body)
         resp.raise_for_status()
+        return body if isinstance(body, list) else []
+
+    async def check_update_progress(self, update_id: str) -> dict:
+        resp = await self._post_raw(CHECK_UPDATE_PROGRESS,
+                                    {"update_id": update_id},
+                                    self.auth_headers)
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", CHECK_UPDATE_PROGRESS, resp.status_code, body)
+        if resp.is_error:
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    async def mark_update_read(self, update_id: str, like: bool = False,
+                               follow: bool = False) -> None:
+        resp = await self._post_raw(
+            MARK_UPDATE_READ,
+            {"update_id": update_id, "like": like, "follow": follow,
+             "dislike": False, "unfollow": False},
+            self.auth_headers,
+        )
+        self.logger.log_api("POST", MARK_UPDATE_READ, resp.status_code,
+                            self._json_or_raw(resp))
+        if resp.is_error:
+            print(f"[updates] mark_update_read {update_id} error "
+                  f"{resp.status_code}")
+
+    async def comment_on_update(self, update_id: str) -> None:
+        resp = await self._post_raw(
+            COMMENT_TO_POST,
+            {"update_id": update_id, "nickname": random.choice(NICKNAMES),
+             "text": random.choice(REPLIES)},
+            self.auth_headers,
+        )
+        self.logger.log_api("POST", COMMENT_TO_POST, resp.status_code,
+                            self._json_or_raw(resp))
+        if resp.is_error:
+            print(f"[updates] comment {update_id} error {resp.status_code}")
+
+    async def _engage_updates(self, limit: int = 20) -> None:
+        """Pull update documents and read/like/comment on new ones."""
+        for doc in await self.fetch_updates(limit=limit):
+            update_id = doc.get("update_id")
+            if not update_id or update_id in self.seen_updates:
+                continue
+            self.seen_updates.add(update_id)
+            self.logger.log_inbox({"event": "update", "id": None,
+                                   "data": json.dumps(doc),
+                                   "ts": int(time.time())})
+            print(f"[updates] <- {update_id} by {doc.get('nickname')}: "
+                  f"{str(doc.get('text'))[:60]!r} "
+                  f"(annotated={doc.get('annotated')})")
+            await self.mark_update_read(update_id, like=random.random() < 0.3)
+            progress = await self.check_update_progress(update_id)
+            if progress:
+                print(f"[updates] progress {update_id}: {progress}")
+            if random.random() < 0.5:
+                await self.comment_on_update(update_id)
 
     async def subscribe(self) -> None:
         while True:
@@ -1201,6 +1283,7 @@ class AutoBot:
         while True:
             try:
                 await self.post_update()
+                await self._engage_updates()
             except httpx.HTTPError as exc:
                 print(f"[updates] error: {exc}")
             await asyncio.sleep(interval)

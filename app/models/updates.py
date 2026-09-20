@@ -189,12 +189,12 @@ class UpdatesResponse(BaseModel):
     update_id: str
     user_id: str
     nickname: Optional[str] = Field(None, description="The name of the poster")
-    text: str = Field(..., description="Not encrypted text", max_length=1000)
+    text: str = Field(..., description="Not encrypted text", max_length=10000)
     expires: int
     media: Optional[Media] = Field(None, description="If the update is media, it is in here")
-    annotations: Optional[List[Annotations]]
+    annotations: Optional[List[Annotations]] = None
     safety: Optional[ContentSafetyAnnotation] = None
-    annotated: bool =False
+    annotated: bool = False
 
 
 

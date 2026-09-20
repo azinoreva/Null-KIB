@@ -14,7 +14,7 @@ An async load-testing and demo bot that creates multiple accounts, connects to t
 2. **Contact sharing** -- periodically publishes a contact card (nickname, title, bio, public key) and sends the card URL to a target user or random peer.
 3. **SSE streaming** -- opens a persistent Server-Sent Events connection at `/api/subscribe` and dispatches every inbound event to `dispatch_incoming`.
 4. **Chat loop** -- pulls the REST inbox (`/api/messages`) and drains the SSE queue, replying randomly to incoming plaintext or encrypted messages.
-5. **Updates loop** -- posts a random status update with a category and hashtag every `--updates-interval` seconds.
+5. **Updates loop** -- posts a random status update (occasionally with media), then pulls `/get_updates`, marks new updates read (sometimes likes), checks progress counters, and occasionally comments on them.
 6. **Random pings** -- checks presence of known peers and sends a random greeting/question.
 
 ### Encryption modes

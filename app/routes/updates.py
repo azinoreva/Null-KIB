@@ -180,22 +180,24 @@ async def add_annotations(
     # Pull it out_edit it and return it back
 
     update = await redis.get(UPDATE_KEY.format(update_id=payload.update_id))
+    if update is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                            detail="Update not found or expired")
     doc_raw = json.loads(update)
 
-    # edit the category and the annotations
-
-    doc_raw.category = payload.category
-    edited_doc= {
+    # Edit the category and the annotations.
+    doc_raw["category"] = payload.category.value
+    edited_doc = {
         **doc_raw,
         "annotated": True,
-        "annotations": payload.annotations,
-        "safety": payload.safety,
+        "annotations": [a.model_dump() for a in payload.annotations],
+        "safety": payload.safety.model_dump(),
     }
-    pipe=redis.pipeline()
+    pipe = redis.pipeline()
     pipe.delete(UPDATE_KEY.format(update_id=payload.update_id))
     pipe.set(UPDATE_KEY.format(update_id=payload.update_id), json.dumps(edited_doc), ex=expiration)
     pipe.rpush(ALL_UPDATES_KEY, payload.update_id)
-    pipe.rpush(CATEGORY_KEY.format(category=payload["category"]), payload.update_id)
+    pipe.rpush(CATEGORY_KEY.format(category=payload.category.value), payload.update_id)
 
     # Index it under its hashtag.
     pipe.rpush(HASHTAG_KEY.format(hashtag=doc_raw["hashtag"]), payload.update_id)
