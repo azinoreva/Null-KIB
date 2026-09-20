@@ -12,6 +12,7 @@ class Categories(str, Enum):
     local = "local"
     crime = "crime"
     weather = "weather"
+    disaster = "disaster"
 
     # Business & Economy
     business = "business"
@@ -53,6 +54,8 @@ class Categories(str, Enum):
     learning = "learning"
     books = "books"
     languages = "languages"
+    study = "study"
+    
 
     # Entertainment & Culture
     entertainment = "entertainment"
@@ -137,6 +140,7 @@ class SentAnnotations(BaseModel):
     user_id:str
     category: Categories # the chosen category that should be swapped to
     annotations: List[Annotations] 
+    safety: ContentSafetyAnnotation
 
 
 class AcknowledgeUpdate(BaseModel):
@@ -189,8 +193,9 @@ class UpdatesResponse(BaseModel):
     expires: int
     media: Optional[Media] = Field(None, description="If the update is media, it is in here")
     annotations: Optional[List[Annotations]]
+    safety: Optional[ContentSafetyAnnotation] = None
     annotated: bool =False
-    
+
 
 
 class UpdateProgress(BaseModel):

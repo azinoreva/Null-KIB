@@ -187,7 +187,8 @@ async def add_annotations(
     edited_doc= {
         **doc_raw,
         "annotated": True,
-        "annotations":payload.annotations
+        "annotations": payload.annotations,
+        "safety": payload.safety,
     }
     pipe=redis.pipeline()
     pipe.delete(UPDATE_KEY.format(update_id=payload.update_id))
