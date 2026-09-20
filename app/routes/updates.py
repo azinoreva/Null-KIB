@@ -70,6 +70,7 @@ async def write_user_updates(
         text=data["text"],
         expires=expiration,
         media=data["media"] if data["media"] else None,
+        annotated=False
     )
 
 

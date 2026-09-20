@@ -7,7 +7,7 @@ from app.utility._redis import get_redis_client
 from redis.asyncio import Redis
 from app.routes.authorisations import verify_password, hash_password, normalize_phone_number
 from enum import Enum
-from app.utility.expo import send_push_message
+from app.utility.firebase import send_push
 from app.utility.mails_n_sms import send_otp_sms
 from app.utility.config import settings
 
@@ -178,7 +178,7 @@ async def send_push_notification(
     if sent_to.notification_type == NotificationType.PING:
         message = "Ping from user {}".format(user.get("sub"))
         for token in notification_tokens:
-            send_push_message(token,  message)
+            send_push(token, "Null Ping",  message)
 
     elif sent_to.notification_type == NotificationType.MESSAGE:
         if not sent_to.message:
@@ -188,7 +188,7 @@ async def send_push_notification(
             )
         message = "Message from user {}: {}".format(user.get("sub"), sent_to.message)
         for token in notification_tokens:
-            send_push_message(token,  message)
+            send_push(token, "Message",  message)
 
     elif sent_to.notification_type == NotificationType.SERVER_MESSAGE:
         if not sent_to.message:
@@ -198,7 +198,7 @@ async def send_push_notification(
             )
         message = "Server message: {}".format(sent_to.message)
         for token in notification_tokens:
-            send_push_message(token,  message)
+            send_push(token, "NULL Message", message)
     return {
         "status": "success",
         "message": "Notification sent successfully."
