@@ -192,7 +192,7 @@ async def send_contact_rebound(
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
 ):
-    """in this route the user instantly creates this upon recieving to shares his own contact information to the other user """
+    """In this route the user instantly creates this upon recieving to shares his own contact information to the other user """
     user_id = user["sub"]
     contact_data = {
                 **payload.contact.model_dump(),
@@ -211,19 +211,86 @@ async def send_contact_rebound(
 
 
 
+# ---- Inbox (targeted drop) model ---------------------------------------------
+class DropContactRequest(BaseModel):
+    """Payload for dropping a contact directly into another user's inbox."""
+    recipient_id: str = Field(..., description="The user ID of the recipient this contact is for", max_length=128)
+    contact: Contact
+    expires_in: int = Field(
+        DEFAULT_EXPIRY_SECONDS,
+        ge=MIN_EXPIRY_SECONDS,
+        le=MAX_EXPIRY_SECONDS,
+        description="Seconds until this dropped contact expires (max 48 hours).",
+    )
 
 
+# ---- Redis key helper for inbox ----------------------------------------------
+def _inbox_key(recipient_id: str) -> str: return f"contact:inbox:{recipient_id}"
 
 
+# ---- Atomic fetch-and-clear of the whole inbox hash --------------------------
+FETCH_INBOX_SCRIPT = """
+local vals = redis.call('HGETALL', KEYS[1])
+if #vals == 0 then
+    return nil
+end
+redis.call('DEL', KEYS[1])
+return vals
+"""
 
 
+@router.post("/drop_contact")
+async def drop_contact(
+    payload: DropContactRequest,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """Drop a contact directly into another user's inbox.
+
+    Unlike /send_contact, this doesn't produce a shareable link — the
+    contact is addressed straight to `recipient_id` and only that user
+    can retrieve it via /check_contact.
+    """
+    sender_id = user["sub"]
+
+    if payload.recipient_id == sender_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You can't drop a contact for yourself",
+        )
+
+    contact_data = {
+        **payload.contact.model_dump(),
+        "contact_id": sender_id,
+        "server_id": settings.server_id,
+    }
+
+    inbox_key = _inbox_key(payload.recipient_id)
+    pipe = redis.pipeline()
+    pipe.hset(inbox_key, sender_id, json.dumps(contact_data))
+    pipe.expire(inbox_key, payload.expires_in)
+    await pipe.execute()
+
+    return {"message": "Contact dropped successfully"}
 
 
+@router.post("/check_contact")
+async def check_contact(
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """Check the caller's inbox for any contacts left for them.
 
+    If anything is found, it's returned and the inbox is cleared in the
+    same atomic step (so a contact is delivered exactly once).
+    """
+    recipient_id = user["sub"]
 
+    raw = await redis.eval(FETCH_INBOX_SCRIPT, 1, _inbox_key(recipient_id))
 
+    if not raw:
+        return {"contacts": []}
 
-
-    # IN this route you a user checks if any contact information was left for him. 
-    # If the contact information was left, the user will be able to see it.
-
+    # raw is a flat [sender_id, json_value, sender_id, json_value, ...] list.
+    contacts = [json.loads(raw[i + 1]) for i in range(0, len(raw), 2)]
+    return {"contacts": contacts}

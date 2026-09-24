@@ -1,13 +1,112 @@
 [
-    {
-        "serverId": "server_1",
-        "serverName": "Null main Server",
-        "serverUrl": "https://nullrelay.com",
-        "mediaUrl": "https://media.nullrelay.com",
-        "mediaSizeLimit": 100000,
-        "mediaTimer": 86400,
-        "maxPayload": 5,
-        "capabilities": 0 
-
-    }
+  {
+    "serverId": "server_2",
+    "serverName": "Null main Server",
+    "serverUrl": "127:0.0.1:8000",
+    "mediaUrl": "",
+    "serverType": "public",
+    "mediaSizeLimit": 0,
+    "mediaTimer": 0,
+    "maxPayload": 5,
+    "capabilities": 0
+  },
+  {
+    "serverId": "server_7",
+    "serverName": "Aurora Relay Node",
+    "serverUrl": "192.168.1.10:8080",
+    "mediaUrl": "https://cdn.example.com/media/aurora",
+    "serverType": "public",
+    "mediaSizeLimit": 52428800,
+    "mediaTimer": 120,
+    "maxPayload": 25,
+    "capabilities": 7
+  },
+  {
+    "serverId": "server_13",
+    "serverName": "Orion Private Hub",
+    "serverUrl": "10.0.0.22:9000",
+    "mediaUrl": "",
+    "serverType": "private",
+    "mediaSizeLimit": 104857600,
+    "mediaTimer": 0,
+    "maxPayload": 50,
+    "capabilities": 15
+  },
+  {
+    "serverId": "server_5",
+    "serverName": "Nebula Edge Server",
+    "serverUrl": "172.16.0.5:8443",
+    "mediaUrl": "https://media.local/nebula",
+    "serverType": "hybrid",
+    "mediaSizeLimit": 20971520,
+    "mediaTimer": 60,
+    "maxPayload": 10,
+    "capabilities": 3
+  },
+  {
+    "serverId": "server_19",
+    "serverName": "Quantum Public Gateway",
+    "serverUrl": "203.0.113.7:443",
+    "mediaUrl": "https://cdn.example.net/quantum",
+    "serverType": "public",
+    "mediaSizeLimit": 1073741824,
+    "mediaTimer": 300,
+    "maxPayload": 100,
+    "capabilities": 31
+  },
+  {
+    "serverId": "server_11",
+    "serverName": "Titan Secure Node",
+    "serverUrl": "198.51.100.42:9443",
+    "mediaUrl": "",
+    "serverType": "private",
+    "mediaSizeLimit": 0,
+    "mediaTimer": 0,
+    "maxPayload": 20,
+    "capabilities": 1
+  },
+  {
+    "serverId": "server_24",
+    "serverName": "Echo Community Server",
+    "serverUrl": "127.0.0.1:7000",
+    "mediaUrl": "https://media.example.org/echo",
+    "serverType": "public",
+    "mediaSizeLimit": 10485760,
+    "mediaTimer": 45,
+    "maxPayload": 8,
+    "capabilities": 2
+  },
+  {
+    "serverId": "server_6",
+    "serverName": "Vertex Hybrid Relay",
+    "serverUrl": "192.0.2.15:5000",
+    "mediaUrl": "",
+    "serverType": "hybrid",
+    "mediaSizeLimit": 734003200,
+    "mediaTimer": 180,
+    "maxPayload": 64,
+    "capabilities": 12
+  },
+  {
+    "serverId": "server_17",
+    "serverName": "Pulsar Edge Node",
+    "serverUrl": "10.10.10.17:8081",
+    "mediaUrl": "https://cdn.example.io/pulsar",
+    "serverType": "private",
+    "mediaSizeLimit": 524288000,
+    "mediaTimer": 90,
+    "maxPayload": 40,
+    "capabilities": 9
+  },
+  {
+    "serverId": "server_30",
+    "serverName": "Zephyr Public Server",
+    "serverUrl": "203.0.113.99:80",
+    "mediaUrl": "",
+    "serverType": "public",
+    "mediaSizeLimit": 31457280,
+    "mediaTimer": 15,
+    "maxPayload": 12,
+    "capabilities": 6
+  }
 ]

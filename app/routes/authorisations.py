@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, status, Header, Depends
 from app.models.user import UserCreate, UserSignUp, UserAccount, RecoveryPolicy, SignIn, ForgotPassword,  RecreateData
-from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, create_refresh_token, verify_refresh_token
+from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, create_refresh_token, verify_refresh_token, sign_user_id, verify_user_id 
 from uuid import uuid4
 from pydantic import BaseModel, Field
 from app.utility._redis import get_redis_client
@@ -8,6 +8,7 @@ from redis.asyncio import Redis
 import random
 from app.utility.mails_n_sms import send_otp_sms
 from app.utility.limiter import exponential_backoff
+from app.utility.config import settings
 import hashlib, secrets, time, base64, json
 from enum import Enum
 
@@ -107,6 +108,7 @@ class ReturnUserCreate(BaseModel):
     schema_version: int
     recovery_type: RecoveryPolicy
     invitation_count: int
+    passport: str
 
 @router.post("/create-new-user-postprocess", response_model=ReturnUserCreate)
 async def create_new_user_postprocess(
@@ -148,15 +150,19 @@ async def create_new_user_postprocess(
     # add a map for phon_number to user_id
     await redis.hset(f"phone_numbers", phone_number, user_id)
 
-    # Also encrypt this data for the user to store 
+    # Also encrypt this data for the user to store, this is for safety incase the server loses its db. It would know and be able to restore a user. 
     security_token_doc = await create_encrypted_token(password=user.password, details=user.model_dump())
+
+    # Sign the user_passport
+    passport = sign_user_id(user_id)
 
     return_doc = {
         "user_id": user_id,
         "schema_version": 1,
         "recovery_type": "standard",
         "invitation_count": 0,
-        **security_token_doc
+        **security_token_doc,
+        passport: passport
     }
     # Delete the pin from Redis
     await redis.delete(f"otp_{phone_number}")
@@ -243,7 +249,7 @@ async def invite_user(
         expiration=20*60  # 20 minutes in seconds
     )
 
-
+# For now the invitation thing would not be implemented. All users will not be annonymous for now the invitation should be server based
 
 class UserCreatePassword(BaseModel):
     password: str = Field(max_length=20, min_length=8)
@@ -457,7 +463,66 @@ async def invitation_count(
     return InvitationsLeft(remaining=int(remaining_invite), next_reset=time_exp)
 
 
+class Passport(BaseModel):
+    passport: str = Field(..., alias="passport_token", max_length=500)
+    user_id: str = Field(..., alias="userId", max_length=40)
+    invite_pin: Optional[str] = Field(None, max_length=10)
 
+@router.post("/server-entry", response_model=SignInReturn)
+async def server_entry(
+    passport: Passport,
+    redis: Redis = Depends(get_redis_client)
+):
+    # Later Do a more serious rate limiting that uses someone's forwarded ip address and the user_id using redis
 
-# Later add this: Sign a user_data and that is what they would use as they trasverse other servers.
+    if settings.server_type == "private" and passport.invite_pin is None:
+        raise HTTPException(status_code=403, detail="Invite pin required")
+
+    # Check if the passport is valid
+    confirm = verify_user_id(passport.user_id, passport.passport)
+    if not confirm:
+        raise HTTPException(status_code=403, detail="Invalid passport")
+    
+    access_token = create_access_token(user_id=passport.user_id, expires_minutes=24*60)  # Access token valid for 24 hours
+    refresh_token = create_refresh_token(user_id=passport.user_id, expires_minutes=24*60*7)  # Refresh token valid for 7 days
+        
+    return SignInReturn(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires=24*60*60  # 24 hours in seconds
+        )
 # Make one more route where 2 users would submit their servers list and commonality would be shown. so that messages can flow through these other servers. then in the app add a table for server list so that messages can hop across multiple servers if one is down.
+class Servers(BaseModel):
+    server_ids: list[str] = Field(..., description="List of server ids", max_length=500)
+@router.post("/add-servers")
+async def exchange_servers_add(
+    servers: Servers,
+    user: dict = Depends(require_jwe_auth), 
+    redis: Redis = Depends(get_redis_client)
+):
+    # save the servers list to redis
+    await redis.sadd(f"servers:{user['user_id']}", *servers.server_ids)
+
+    return {
+        "message": "Servers saved successfully"
+    }
+
+    
+
+class ConfirmServers(BaseModel):
+    user_id: str
+@router.post("/exchange-servers", response_model=Servers)
+async def exchange_servers(
+    servers: ConfirmServers,
+    user: dict = Depends(require_jwe_auth), 
+    redis: Redis = Depends(get_redis_client)
+):
+    # get the servers list from redis
+    servers_list = await redis.smembers(f"servers:{servers.user_id}")
+    if servers_list:
+        return Servers(server_ids=list(servers_list))
+    # The client app is to use the very first server it has in common with the other user to send the message. 
+    else: 
+        return Servers(server_ids=[])
+
+

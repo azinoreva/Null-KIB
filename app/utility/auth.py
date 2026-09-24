@@ -9,10 +9,44 @@ from jwcrypto.common import base64url_encode
 from .config import settings
 from . import _redis
 import traceback
-
-
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+import base64
+from functools import lru_cache
 
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+@lru_cache(maxsize=1)
+def load_private_key():
+    raw = base64.b64decode(settings.server_private_key)
+    return serialization.load_pem_private_key(raw, password=None)
+
+@lru_cache(maxsize=1)
+def load_public_key():
+    raw = base64.b64decode(settings.server_public_key)
+    return serialization.load_pem_public_key(raw)
+
+def sign_user_id(user_id):
+    """Sign a user_id string with the server's private key."""
+    if isinstance(user_id, str):
+        user_id = user_id.encode("utf-8")
+    signature = load_private_key.sign(user_id)
+    # Return hex so it's easy to store in a DB / send over JSON
+    return signature.hex()
+
+
+def verify_user_id(user_id, signature_hex):
+    """Verify a user_id against a hex-encoded signature."""
+    if isinstance(user_id, str):
+        user_id = user_id.encode("utf-8")
+    signature = bytes.fromhex(signature_hex)
+    try:
+       load_public_key.verify(signature, user_id)
+       return True
+    except InvalidSignature:
+        return False
+
 
 
 def _get_jws_secret() -> str:
@@ -77,6 +111,7 @@ async def require_jwe_auth(request: Request,
 	credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
 ) -> dict[str, Any]:
 	if not credentials or not credentials.credentials:
+		print(credentials) # Delete this later
 		raise HTTPException(
 			status_code=status.HTTP_401_UNAUTHORIZED,
 			detail="Missing bearer token",
