@@ -435,23 +435,90 @@ def sealed_box_encrypt(public_key_b64: str, plaintext: str) -> str:
 
 def sealed_box_decrypt(private_key_b64: str, packed_message_b64: str) -> str:
     """Inverse of sealed_box_encrypt using OUR X25519 private key."""
-    packed = base64.b64decode(packed_message_b64)
-    if len(packed) < 32 + 12 + 16:
-        raise ValueError("Encrypted message is malformed or truncated.")
-    ephemeral_pub = packed[:32]
-    nonce = packed[32:44]
-    ciphertext = packed[44:-16]
-    mac = packed[-16:]
-    shared_secret = x25519.X25519PrivateKey.from_private_bytes(
-        b64_decode_tolerant(private_key_b64) if _is_b64_key(private_key_b64)
-        else private_key_b64
-    ).exchange(x25519.X25519PublicKey.from_public_bytes(ephemeral_pub))
+    private_key, packed = _unpack_sealed_box(private_key_b64, packed_message_b64)
+    ephemeral_pub, nonce, ciphertext, mac = packed
+    shared_secret = derive_shared_secret(private_key, ephemeral_pub)
     plaintext = gcm_decrypt(shared_secret, nonce, ciphertext, mac)
     return plaintext.decode("utf-8")
 
 
+def _unpack_sealed_box(private_key_b64: str, packed_message_b64: str):
+    """Shared guts of sealed_box_decrypt / open_sealed_box.
+
+    Returns (x25519_private_key_bytes, (ephemeral_pub, nonce, ct, mac)).
+    """
+    packed = b64_decode_tolerant(packed_message_b64)
+    if len(packed) < 32 + 12 + 16:
+        raise ValueError("Encrypted message is malformed or truncated.")
+    raw_private = (
+        b64_decode_tolerant(private_key_b64)
+        if _is_b64_key(private_key_b64)
+        else private_key_b64
+    )
+    return (
+        raw_private,
+        (packed[:32], packed[32:44], packed[44:-16], packed[-16:]),
+    )
+
+
+def seal_for_peer(peer_x25519_public_key: str, plaintext: bytes) -> tuple[str, str]:
+    """Seal [plaintext] to an X25519 public key for the /dh-drop route.
+
+    Returns (dh_enc_key, dh_enc_nonce) as urlsafe base64. dh_enc_key is the
+    full packed box (ephemeral pub || nonce || ciphertext || mac) and
+    dh_enc_nonce is the AEAD nonce, carried separately so the recipient can
+    confirm it is decrypting the drop it was handed.
+
+    Mirrors the recipient side of the app's asymetric_encryption.dart.
+    """
+    recipient_pub = b64_decode_tolerant(peer_x25519_public_key)
+    if len(recipient_pub) != 32:
+        raise ValueError("Peer DH public key must be 32 bytes.")
+
+    ephemeral = generate_ephemeral_key_pair()
+    shared_secret = derive_shared_secret(ephemeral["private_key"], recipient_pub)
+    box = gcm_encrypt(shared_secret, plaintext)
+    packed = (
+        ephemeral["public_key"]
+        + box["nonce"]
+        + box["ciphertext"]
+        + box["mac"]
+    )
+    return b64url_encode(packed), b64url_encode(box["nonce"])
+
+
+def open_dh_drop(private_key_b64: str, dh_enc_key: str,
+                 expected_nonce: str | None = None) -> bytes:
+    """Decrypt a /dh-drop box with our own X25519 private key.
+
+    The recipient's static X25519 key is the one that was published on their
+    contact card, so the sender's ECDH here lands on the same secret their
+    chat session will use.
+    """
+    private_key, (ephemeral_pub, nonce, ciphertext, mac) = _unpack_sealed_box(
+        private_key_b64, dh_enc_key
+    )
+    if expected_nonce and b64_decode_tolerant(expected_nonce) != nonce:
+        raise ValueError("dh drop nonce does not match the one it was sent with")
+    shared_secret = derive_shared_secret(private_key, ephemeral_pub)
+    return gcm_decrypt(shared_secret, nonce, ciphertext, mac)
+
+
+_B64_KEY_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_="
+)
+
+
 def _is_b64_key(value: str) -> bool:
-    return len(value) == 44 or (len(value) == 43 and value.endswith("="))
+    """Is this a base64 (or base64url) 32 byte key rather than raw key bytes?
+
+    32 bytes is 44 chars with padding or 43 without, and Dart's
+    base64UrlEncode never pads, so both lengths have to be accepted. Callers
+    hand us whichever of the two the contact card happened to carry.
+    """
+    if not isinstance(value, str) or len(value) not in (43, 44):
+        return False
+    return not (set(value) - _B64_KEY_CHARS)
 
 
 # --------------------------------------------------------------------------
@@ -504,6 +571,7 @@ class CryptoState:
     def __init__(self, directory):
         self.store = JsonStore(directory)
         self.identity = self.store.load("identity") or None
+        self.dh_key = self.store.load("dh_key") or None
         self.contacts = self.store.load("contacts")
         self.sessions = self.store.load("sessions")
         self.ratchets = self.store.load("ratchets")
@@ -536,6 +604,33 @@ class CryptoState:
     @property
     def private_key_bytes(self) -> bytes:
         return _deser_bytes(self.identity["private_key"])
+
+    # ---- long lived X25519 DH key (published on our contact card) ----
+    def ensure_dh_key(self) -> dict:
+        """Static X25519 pair used for /dh-drop, distinct from the Ed25519
+        identity above and from the per-handshake ephemerals."""
+        if self.dh_key and self.dh_key.get("private_key"):
+            return self.dh_key
+        keypair = generate_ephemeral_key_pair()
+        self.dh_key = {
+            "private_key": _ser_bytes(keypair["private_key"]),
+            "public_key": _ser_bytes(keypair["public_key"]),
+        }
+        self.save()
+        return self.dh_key
+
+    @property
+    def dh_public_key_b64(self) -> str:
+        return self.ensure_dh_key()["public_key"]
+
+    @property
+    def dh_private_key_bytes(self) -> bytes:
+        return _deser_bytes(self.ensure_dh_key()["private_key"])
+
+    @property
+    def dh_public_key_bytes(self) -> bytes:
+        """Raw 32 byte X25519 public key, which is what a dh drop seals."""
+        return _deser_bytes(self.ensure_dh_key()["public_key"])
 
     # ---- ratchets ----
     def get_ratchet(self, conversation_id: str):
@@ -611,6 +706,7 @@ class CryptoState:
 
     def save(self) -> None:
         self.store.save("identity", self.identity)
+        self.store.save("dh_key", self.dh_key)
         self.store.save("contacts", self.contacts)
         self.store.save("sessions", self.sessions)
         self.store.save("ratchets", self.ratchets)

@@ -1,4 +1,4 @@
-import hashlib, json, time, jwt
+import hashlib, json, time, jwt, secrets
 from typing import Any
 from uuid import uuid4
 from fastapi import HTTPException, Request, Security, status, WebSocket
@@ -13,26 +13,58 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 import base64
 from functools import lru_cache
+from pathlib import Path
 
 bearer_scheme = HTTPBearer(auto_error=False)
+
+REFRESH_TTL_SECONDS = 24 * 60 * 60          # refresh lifetime
+BLOCKLIST_TTL_SECONDS = 30 * 24 * 60 * 60   # passport jti block lifetime
+
+
+SERVER_KEY_DIR = Path(__file__).resolve().parent.parent.parent
+SERVER_PRIVATE_KEY_FILE = SERVER_KEY_DIR / "server_private_key.pem"
+SERVER_PUBLIC_KEY_FILE = SERVER_KEY_DIR / "server_public_key.pem"
+
+
+def _server_key_bytes(env_value: str, pem_path: Path, what: str) -> bytes:
+    """PEM bytes for the server's Ed25519 key.
+
+    Deployment passes the key base64 encoded in the environment. Locally we
+    fall back to the .pem next to the repo, so signing works without having to
+    copy the key into .env by hand.
+    """
+    if env_value:
+        return base64.b64decode(env_value)
+    if not pem_path.exists():
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Server {what} is not configured (set the env var or provide {pem_path.name})",
+        )
+    return pem_path.read_bytes()
 
 
 @lru_cache(maxsize=1)
 def load_private_key():
-    raw = base64.b64decode(settings.server_private_key)
-    return serialization.load_pem_private_key(raw, password=None)
+    return serialization.load_pem_private_key(
+        _server_key_bytes(settings.server_private_key, SERVER_PRIVATE_KEY_FILE,
+                          "private key"),
+        password=None,
+    )
+
 
 @lru_cache(maxsize=1)
 def load_public_key():
-    raw = base64.b64decode(settings.server_public_key)
-    return serialization.load_pem_public_key(raw)
+    return serialization.load_pem_public_key(
+        _server_key_bytes(settings.server_public_key, SERVER_PUBLIC_KEY_FILE,
+                          "public key")
+    )
+
 
 def sign_user_id(user_id):
     """Sign a user_id string with the server's private key."""
     if isinstance(user_id, str):
         user_id = user_id.encode("utf-8")
-    signature = load_private_key.sign(user_id)
-    # Return hex so it's easy to store in a DB / send over JSON
+    signature = load_private_key().sign(user_id)
     return signature.hex()
 
 
@@ -42,351 +74,344 @@ def verify_user_id(user_id, signature_hex):
         user_id = user_id.encode("utf-8")
     signature = bytes.fromhex(signature_hex)
     try:
-       load_public_key.verify(signature, user_id)
-       return True
+        load_public_key().verify(signature, user_id)
+        return True
     except InvalidSignature:
         return False
 
 
-
 def _get_jws_secret() -> str:
-	if not settings.jwe_secret:
-		raise HTTPException(
-			status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-			detail="JWS secret is not configured",
-		)
-	return settings.jwe_secret
+    if not settings.jwe_secret:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="JWS secret is not configured",
+        )
+    return settings.jwe_secret
 
 
-def create_access_token(user_id: str, expires_minutes: int ) -> str:
-	exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
-	secret = _get_jws_secret()
-	payload: dict[str, Any] = {
-		"sub": user_id,
-		"iat": int(time.time()),
-		"exp": int(time.time()) + (exp_minutes * 60),
-	}
-	token = jwt.encode(payload, secret, algorithm="HS256")
-	return token
+def _refresh_key(refresh_id: str) -> str:
+    return f"refresh:{refresh_id}"
 
-def create_annotator_token(annotator_id: str, expires_minutes: int ) -> str:
-	exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
-	secret = _get_jws_secret()
-	payload: dict[str, Any] = {
-		"sub": annotator_id,
-		"iat": int(time.time()),
-		"exp": int(time.time()) + (exp_minutes * 60),
-		"type": "annotator"
-	}
-	token = jwt.encode(payload, secret, algorithm="HS256")
-	return token
 
-async def verify_access_token(
-	token: str
+def _blocked_jti_key(jti: str) -> str:
+    return f"blocked_jti:{jti}"
+
+
+async def _decode_jws(token: str) -> dict[str, Any]:
+    secret = _get_jws_secret()
+    try:
+        return jwt.decode(token, secret, algorithms=["HS256"])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+
+
+# ---------------------------------------------------------------------------
+# Access tokens
+# ---------------------------------------------------------------------------
+
+def create_access_token(
+    user_id: str,
+    jti: str | None = None,
+    expires_minutes: int | None = None,
+) -> str:
+    exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
+    secret = _get_jws_secret()
+    payload: dict[str, Any] = {
+        "sub": user_id,
+        "jti": jti or str(uuid4()),
+        "iat": int(time.time()),
+        "exp": int(time.time()) + (exp_minutes * 60),
+        "type": "access",
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+def create_annotator_token(annotator_id: str, expires_minutes: int | None = None) -> str:
+    exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
+    secret = _get_jws_secret()
+    payload: dict[str, Any] = {
+        "sub": annotator_id,
+        "iat": int(time.time()),
+        "exp": int(time.time()) + (exp_minutes * 60),
+        "type": "annotator",
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+async def verify_access_token(token: str) -> dict[str, Any]:
+    payload = await _decode_jws(token)
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
+    if not payload.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
+    return payload
+
+
+async def require_jwe_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
 ) -> dict[str, Any]:
-	secret = _get_jws_secret()
-	try:
-		payload = jwt.decode(token, secret, algorithms=["HS256"])
-	except jwt.ExpiredSignatureError:
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Token expired",
-		)
-	except jwt.InvalidTokenError:
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Invalid token",
-		)
-
-	if not payload.get("sub"):
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Token subject missing",
-		)
-
-	return payload
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    token = credentials.credentials.strip()
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    payload = await verify_access_token(token)
+    request.state.user_id = payload.get("sub")
+    return payload
 
 
-async def require_jwe_auth(request: Request,
-	credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+async def require_annotator_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
 ) -> dict[str, Any]:
-	if not credentials or not credentials.credentials:
-		print(credentials) # Delete this later
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Missing bearer token",
-		)
-	token = credentials.credentials.strip()
-	if not token:
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Missing bearer token",
-		)
-	payload = await verify_access_token(token)
-	request.state.user_id = payload.get("sub")
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    token = credentials.credentials.strip()
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
 
-	return payload
+    payload = await _decode_jws(token)
+    if payload.get("type") != "annotator":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Wrong token type")
+    if not payload.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
+
+    request.state.user_id = payload.get("sub")
+    return payload
 
 
-async def require_annotator_auth(request: Request,
-	credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+# ---------------------------------------------------------------------------
+# Refresh tokens + session store (B: rotation with reuse detection)
+# ---------------------------------------------------------------------------
+
+def create_refresh_token(
+    user_id: str,
+    jti: str | None = None,
+    refresh_id: str | None = None,
+    expires_minutes: int | None = None,
+) -> str:
+    """Mint a refresh token.
+
+    jti is the *session* id: pass the same one the access token carries so a
+    single revoke (see revoke_session) kills the whole session, and so the
+    reuse check in rotate_refresh_token has something to match on.
+    refresh_id identifies this specific token's row in Redis, which is what
+    rotation consumes and reuse detection looks for.
+    """
+    exp_minutes = expires_minutes if expires_minutes is not None else REFRESH_TTL_SECONDS // 60
+    secret = _get_jws_secret()
+    payload: dict[str, Any] = {
+        "sub": user_id,
+        "jti": jti or str(uuid4()),
+        "rid": refresh_id or secrets.token_urlsafe(32),
+        "iat": int(time.time()),
+        "exp": int(time.time()) + (exp_minutes * 60),
+        "type": "refresh_token",
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+async def issue_session(
+    user_id: str,
+    jti: str | None = None,
+    access_expires_minutes: int | None = None,
+    refresh_expires_minutes: int | None = None,
+) -> dict[str, str]:
+    """
+    Call this once a caller has been proven to own [user_id] (password, passport
+    or invitation). Mints the access+refresh pair and writes the refresh row so
+    rotation and reuse detection have something to work with.
+
+    Returns the pair plus the session jti they share.
+    """
+    session_jti = jti or str(uuid4())
+    refresh_id = secrets.token_urlsafe(32)
+    refresh_ttl = (
+        refresh_expires_minutes * 60
+        if refresh_expires_minutes is not None
+        else REFRESH_TTL_SECONDS
+    )
+    refresh_exp = int(time.time()) + refresh_ttl
+
+    await _redis.set(
+        _refresh_key(refresh_id),
+        json.dumps({"sub": user_id, "jti": session_jti, "exp": refresh_exp}),
+        ex=refresh_ttl,
+    )
+
+    return {
+        "access_token": create_access_token(
+            user_id, session_jti, access_expires_minutes
+        ),
+        "refresh_token": create_refresh_token(
+            user_id, session_jti, refresh_id, refresh_expires_minutes
+        ),
+        "jti": session_jti,
+    }
+
+
+async def verify_refresh_token(
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
 ) -> dict[str, Any]:
-	if not credentials or not credentials.credentials:
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Missing bearer token",
-		)
-	token = credentials.credentials.strip()
-	if not token:
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Missing bearer token",
-		)
-	
-	payload = await verify_access_token(token)
-	if payload.get("type") != "annotator":
-		raise HTTPException(
-			status_code=status.HTTP_401_UNAUTHORIZED,
-			detail="Wrong token type"
-		)
-	request.state.user_id = payload.get("sub")
+    """FastAPI dependency: returns the refresh payload. Does NOT rotate."""
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    token = credentials.credentials.strip()
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
 
-	return payload
+    payload = await _decode_jws(token)
+    if payload.get("type") != "refresh_token":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
+    if not payload.get("sub") or not payload.get("rid") or not payload.get("jti"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed refresh token")
+    return payload
 
 
+async def rotate_refresh_token(payload: dict[str, Any]) -> dict[str, str]:
+    """
+    Call this inside the refresh endpoint after verify_refresh_token.
+    Returns a fresh access+refresh pair, or raises 401.
+    """
+    jti = payload["jti"]
+    refresh_id = payload["rid"]
+
+    # If the passport jti has been blocked (logout, re-login elsewhere), kill it.
+    if await _redis.get(_blocked_jti_key(jti)):
+        await _redis.delete(_refresh_key(refresh_id))
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked")
+
+    stored = await _redis.get(_refresh_key(refresh_id))
+    if stored is None:
+        # Refresh row gone: either already rotated or revoked. Treat as reuse.
+        await _redis.set(_blocked_jti_key(jti), "1", ex=BLOCKLIST_TTL_SECONDS)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token reuse detected")
+
+    await _redis.delete(_refresh_key(refresh_id))
+    return await issue_session(payload["sub"], jti)
 
 
-def _derive_encryption_key(password: str, salt: str, salt_version: int = 1) -> jwk.JWK:
-	"""
-	Derive JWE key from password and salt.
-	
-	Args:
-		password: The password to derive the key from
-		salt: The salt value
-		salt_version: The version of salt algorithm to use (default: 1)
-	"""
-	# Combine password, salt, and version, then hash
-	combined = f"{password}:{salt}:{salt_version}".encode("utf-8")
-	key_bytes = hashlib.sha256(combined).digest()
-	return jwk.JWK(kty="oct", k=base64url_encode(key_bytes))
+async def revoke_session(payload: dict[str, Any]) -> None:
+    """
+    Logout: block the passport jti and drop the refresh row.
+    Everything carrying this jti (access, refresh) dies within one access-TTL.
+    """
+    jti = payload.get("jti")
+    refresh_id = payload.get("rid")
+    if jti:
+        await _redis.set(_blocked_jti_key(jti), "1", ex=BLOCKLIST_TTL_SECONDS)
+    if refresh_id:
+        await _redis.delete(_refresh_key(refresh_id))
 
 
-async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]:
-	"""
-	Create a user_id and encrypt it in a JWE token.
-	
-	Args:
-		user_id: The ID of the user to encrypt
-		password: Max 15 character password for encryption key
-		
-	Returns:
-		dict with 'token' (format: v1:salt:jwe_token), 'user_id', and 'salt' keys
-	"""
-	
-	# Create versioned salt
-	salt_version = 1
-	salt = hashlib.sha256(str(uuid4()).encode()).hexdigest()[:16]
-	salt_with_version = f"{salt_version}:{salt}"
-	
-	# Derive encryption key from password and salt
-	key = _derive_encryption_key(password, salt, salt_version)
-	
+# ---------------------------------------------------------------------------
+# JWE + invitation
+# ---------------------------------------------------------------------------
 
-	payload: dict[str, Any] = {
-		**details
-	}
-	
-	plaintext = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-	protected_header = {"alg": "dir", "enc": "A256GCM", "typ": "JWE"}
-	
-	token = jwe.JWE(plaintext=plaintext, protected=protected_header)
-	token.add_recipient(key)
-	encrypted_token = token.serialize(compact=True)
-	
-	# Format: version:salt:encrypted_token
-	formatted_token = f"{salt_with_version}:{encrypted_token}"
-	
-	return {
-		"security_token": formatted_token,
-		"salt_version": salt_version,
-	}
+INVITATION_TTL_SECONDS = 20 * 60      # token lifetime
+INVITATION_ROW_TTL_SECONDS = 30 * 60  # Redis row outlives the token slightly
 
 
-
-async def decrypt_token(token: str, password: str) -> dict:
-	"""
-	Decrypt a JWE token using password and extracted salt.
-	
-	Args:
-		token: Encrypted token in format v1:salt:jwe_token
-		password: Password used during encryption
-		salt_version: The version of salt algorithm to use (default: 1)
-		
-	Returns:
-		Payload dict on success, False on decryption failure
-	"""
-	try:
-		if len(password) > 20:
-			raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be max 15 characters")
-		
-		# Parse token format: version:salt:jwe_token
-		parts = token.split(":", 2)
-		if len(parts) != 3:
-			raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token format")
-		
-		salt_version, salt, jwe_token = parts
-		
-		# Derive the same encryption key using password and salt with version
-		key = _derive_encryption_key(password, salt, salt_version)
-		
-		# Deserialize and decrypt
-		jwe_obj = jwe.JWE()
-		jwe_obj.deserialize(jwe_token)
-		jwe_obj.decrypt(key)
-		payload = json.loads(jwe_obj.payload.decode("utf-8"))
-		
-		# Return user_id and the full document
-
-		return {
-			**payload
-		  }
-		
-	except Exception:
-		raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+def _invitation_row_key(user_id: str) -> str:
+    return f"invitation:{user_id}"
 
 
 async def _invitation_signed_token(user_id: str) -> str:
-	"""
-	Create a signed JWS invitation token for a user.
-	
-	Args:
-		user_id: UUID of the user to create invitation for
-		
-	Returns:
-		Signed JWT token
-		
-	Raises:
-		HTTPException: If invitation key is not configured
-	"""
-	if not settings.invitation_jws_key:
-		raise HTTPException(
-			status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-			detail="Invitation JWS key is not configured",
-		)
-	
-	# Create payload with 20-minute expiration
-	issued_at = int(time.time())
-	payload: dict[str, Any] = {
-		"user_id": user_id,
-		"iat": issued_at,
-		"exp": issued_at + (20 * 60),  # 20 minutes
-	}
-	
-	# Create signed JWS token
-	token = jwt.encode(payload, settings.invitation_jws_key, algorithm="HS256")
-	
-	# Save user_id to Redis for 30 minutes (expires after token expiry)
-	await _redis.set(f"invitation:{user_id}", user_id, ex=30*60)
-	
-	return token
+    """Sign a short-lived JWS carrying the invited user's future user_id.
+
+    The id is minted here (not at invite time) so the inviter never chooses
+    it, and the matching Redis row is what makes the token single-use.
+    """
+    if not settings.invitation_jws_key:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Invitation JWS key is not configured",
+        )
+
+    issued_at = int(time.time())
+    payload: dict[str, Any] = {
+        "user_id": user_id,
+        "iat": issued_at,
+        "exp": issued_at + INVITATION_TTL_SECONDS,
+    }
+    token = jwt.encode(payload, settings.invitation_jws_key, algorithm="HS256")
+    await _redis.set(_invitation_row_key(user_id), user_id,
+                      ex=INVITATION_ROW_TTL_SECONDS)
+    return token
 
 
 async def verify_invitation_token(
-	request: Request,
-	token: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
-	) -> str | None:
-	"""
-	Verify an invitation token and return the user_id if valid.
-	
-	Args:
-		token: The invitation JWS token to verify
-		
-	Returns:
-		User ID if token is valid, None otherwise
-	"""
-	if not settings.invitation_jws_key:
-		return None
-	
-	try:
-		# Decode and verify the token
-		payload = jwt.decode(token, settings.invitation_jws_key, algorithms=["HS256"])
-	except jwt.ExpiredSignatureError:
-		return None
-	except jwt.InvalidTokenError:
-		return None
-	
-	user_id = payload.get("user_id")
-	if not user_id:
-		return None
-	
-	# Verify user_id exists in Redis
-	redis_user_id = await _redis.get(f"invitation:{user_id}")
-	if redis_user_id != user_id:
-		return None
-	
-	# Remove from Redis after confirmation
-	await _redis.delete(f"invitation:{user_id}")
-	
-	return user_id
+    token: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> str | None:
+    """FastAPI dependency: the invited user_id, or None if not valid.
 
+    Consumes the Redis row, so a token only ever creates one account.
+    """
+    if not settings.invitation_jws_key or not token or not token.credentials:
+        return None
 
-def create_refresh_token(user_id, expires_minutes=None)-> str:
-	exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
-	secret = _get_jws_secret()
-	payload: dict[str, Any] = {
-		"sub": user_id,
-		"iat": int(time.time()),
-		"exp": int(time.time()) + (exp_minutes * 60),
-		"type": "refresh_token"
-	}
-	token = jwt.encode(payload, secret, algorithm="HS256")
-	
-	return token
-
-async def verify_refresh_token(
-    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme)
-) -> dict[str, Any]:
-    # 2. Check if credentials were provided in the header
-    if not credentials or not credentials.credentials:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing bearer token",
-        )
-        
-    token = credentials.credentials.strip()
-    if not token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing bearer token",
-        )
-
-    # 3. Proceed with your existing verification logic using the extracted token
-    secret = _get_jws_secret()
     try:
-        payload = jwt.decode(token, secret, algorithms=["HS256"])
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token expired",
-        )
-    except jwt.InvalidTokenError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token",
-        )
+        payload = jwt.decode(token.credentials.strip(), settings.invitation_jws_key,
+                             algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return None
 
-    if not payload.get("type") or payload.get("type") != "refresh_token":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token type",
-        )
-    if not payload.get("sub"):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token subject missing",
-        )
+    user_id = payload.get("user_id")
+    if not user_id:
+        return None
 
-    
-    return {"user_id": payload.get("sub")}
+    if await _redis.get(_invitation_row_key(user_id)) != user_id:
+        return None
 
+    await _redis.delete(_invitation_row_key(user_id))
+    return user_id
+
+
+def _derive_encryption_key(password: str, salt: str, salt_version: int = 1) -> jwk.JWK:
+    combined = f"{password}:{salt}:{salt_version}".encode("utf-8")
+    key_bytes = hashlib.sha256(combined).digest()
+    return jwk.JWK(kty="oct", k=base64url_encode(key_bytes))
+
+
+async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]:
+    salt_version = 1
+    salt = hashlib.sha256(str(uuid4()).encode()).hexdigest()[:16]
+    salt_with_version = f"{salt_version}:{salt}"
+    key = _derive_encryption_key(password, salt, salt_version)
+
+    payload: dict[str, Any] = {**details}
+    plaintext = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    protected_header = {"alg": "dir", "enc": "A256GCM", "typ": "JWE"}
+
+    token = jwe.JWE(plaintext=plaintext, protected=protected_header)
+    token.add_recipient(key)
+    encrypted_token = token.serialize(compact=True)
+
+    formatted_token = f"{salt_with_version}:{encrypted_token}"
+    return {"security_token": formatted_token, "salt_version": salt_version}
+
+
+async def decrypt_token(token: str, password: str) -> dict:
+    try:
+        if len(password) > 20:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be max 15 characters")
+
+        parts = token.split(":", 2)
+        if len(parts) != 3:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token format")
+
+        salt_version, salt, jwe_token = parts
+        key = _derive_encryption_key(password, salt, salt_version)
+
+        jwe_obj = jwe.JWE()
+        jwe_obj.deserialize(jwe_token)
+        jwe_obj.decrypt(key)
+        payload = json.loads(jwe_obj.payload.decode("utf-8"))
+        return {**payload}
+
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
 

@@ -17,6 +17,7 @@ MAX_EXPIRY_SECONDS       = 48 * 60 * 60   # 48 hours
 DEFAULT_EXPIRY_SECONDS   = 10 * 60        # preserves previous 10-minute default
 MAX_BRUTE_FORCE_DELAY    = 3600           # cap lockout at 1 hour
 BRUTE_FORCE_WINDOW       = 3600           # attempt counter resets after 1h
+DH_DROP_EXPIRY_SECONDS   = 60 * 60        # unclaimed dh drops live for 1 hour
 # -----------------------------------------------------------------------------
 
 
@@ -25,7 +26,15 @@ class Contact(BaseModel):
     nickname: str = Field(..., description="The name of the contact", max_length=50)
     title: str = Field(..., description="The title of the contact", max_length=100)
     bio: str = Field(..., description="The bio of the contact", max_length=500)
-    public_key: str = Field(..., description="The public key of the contact", max_length=128)
+    public_key: str = Field(..., description="The Ed25519 identity public key of the contact", max_length=128)
+    dh_public_key: Optional[str] = Field(
+        None,
+        description=(
+            "The contact's X25519 (Diffie-Hellman) public key, urlsafe base64. "
+            "Needed to seal a dh key to them via /dh-drop. Omit if unknown."
+        ),
+        max_length=128,
+    )
     avatar: Optional[str] = Field(None, description="The avatar of the contact", max_length=29000)
 
 
@@ -294,3 +303,96 @@ async def check_contact(
     # raw is a flat [sender_id, json_value, sender_id, json_value, ...] list.
     contacts = [json.loads(raw[i + 1]) for i in range(0, len(raw), 2)]
     return {"contacts": contacts}
+
+
+def _dh_inbox_key(user_id: str) -> str:
+    return f"dh_inbox:{user_id}"
+
+
+class DHDrop(BaseModel):
+    recipient_id: str = Field(..., description="The recipient's user id", max_length=40)
+    dh_enc_key: str = Field(..., description="The recipient's public dh key, encrypted with the sender's public dh key", max_length=1000)
+    dh_enc_nonce: str = Field(..., description="The nonce used to encrypt the dh key", max_length=40)
+    expires_in: int = Field(
+        DH_DROP_EXPIRY_SECONDS,
+        ge=MIN_EXPIRY_SECONDS,
+        le=MAX_EXPIRY_SECONDS,
+        description=(
+            "Seconds until an unclaimed dh drop is garbage collected "
+            "(max 48 hours). Claiming it via check_dh_drops always clears early."
+        ),
+    )
+
+@router.post("/dh-drop")
+async def dh_drop(
+    dhd: DHDrop,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """Drop a dh key for a recipient.
+
+    This is a one-way operation, the recipient will need to fetch it, push it to their inbox.
+
+    Every user checks their inbox when they open the app for the first time including check contacts. This way
+    we dont need to poll nor send to their servers.
+    """
+    sender_id = user["sub"]
+
+    if dhd.recipient_id == sender_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You can't drop a dh key for yourself",
+        )
+
+    dh_data = {
+        "sender_id": sender_id,
+        "dh_enc_key": dhd.dh_enc_key,
+        "dh_enc_nonce": dhd.dh_enc_nonce,
+        "server_id": settings.server_id,
+    }
+
+    inbox_key = _dh_inbox_key(dhd.recipient_id)
+    pipe = redis.pipeline()
+    pipe.hset(inbox_key, sender_id, json.dumps(dh_data))
+    pipe.expire(inbox_key, dhd.expires_in)
+    await pipe.execute()
+
+    return {"message": "DH key dropped successfully", "expires_in": dhd.expires_in}
+
+
+@router.post("/clear_dh_inbox")
+async def clear_dh_inbox(
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """Wipe the caller's dh inbox without fetching its contents.
+
+    Useful for discarding stale/unwanted dh drops without going through
+    check_dh_drops (e.g. the client wants a clean slate).
+    """
+    recipient_id = user["sub"]
+    deleted = await redis.delete(_dh_inbox_key(recipient_id))
+
+    return {"cleared": bool(deleted)}
+
+
+
+@router.post("/check_dh_drops")
+async def check_dh_drops(
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """Check the caller's inbox for any dh keys left for them.
+
+    Uses the same atomic fetch-and-clear script as check_contact, so a
+    dh key is delivered exactly once.
+    """
+    recipient_id = user["sub"]
+
+    raw = await redis.eval(FETCH_INBOX_SCRIPT, 1, _dh_inbox_key(recipient_id))
+
+    if not raw:
+        return {"dh_drops": []}
+
+    dh_drops = [json.loads(raw[i + 1]) for i in range(0, len(raw), 2)]
+    return {"dh_drops": dh_drops}

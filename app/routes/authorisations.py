@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, status, Header, Depends
 from app.models.user import UserCreate, UserSignUp, UserAccount, RecoveryPolicy, SignIn, ForgotPassword,  RecreateData
-from app.utility.auth import create_access_token, require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, create_refresh_token, verify_refresh_token, sign_user_id, verify_user_id 
+from app.utility.auth import require_jwe_auth, verify_invitation_token, _invitation_signed_token, create_encrypted_token, decrypt_token, verify_refresh_token, issue_session, rotate_refresh_token, sign_user_id, verify_user_id
 from uuid import uuid4
 from pydantic import BaseModel, Field
 from app.utility._redis import get_redis_client
@@ -124,13 +124,11 @@ async def create_new_user_postprocess(
     if stored_pin != user.pin:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Incorrect pin")
 
-    
-
     # Hash the password
     salt, password_hash = hash_password(user.password)
     user_id = str(uuid4())
     # create a json to store the user details
-    user = UserAccount(
+    account = UserAccount(
         _id=user_id,
         phone_number=phone_number,
         password=password_hash,
@@ -144,25 +142,21 @@ async def create_new_user_postprocess(
         schema_version=1,
         encrypted_blob=user.encrypted_blob  # This encrypted blob is the users encrypted password.
     )
-    json_doc = json.dumps(user.model_dump())
+    json_doc = json.dumps(account.model_dump())
     
     await redis.hset("users", user_id, json_doc)
     # add a map for phon_number to user_id
     await redis.hset(f"phone_numbers", phone_number, user_id)
 
-    # Also encrypt this data for the user to store, this is for safety incase the server loses its db. It would know and be able to restore a user. 
-    security_token_doc = await create_encrypted_token(password=user.password, details=user.model_dump())
+    # Also encrypt this data for the user to store, this is for safety incase the server loses its db. It would know and be able to restore a user.
+    # NOTE: the JWE is keyed with the PLAINTEXT password, because the client is the one
+    # that has to decrypt it (see account_recovery) and it only ever knows the password.
+    security_token_doc = await create_encrypted_token(password=user.password, details=account.model_dump())
 
-    # Sign the user_passport
-    passport = sign_user_id(user_id)
-
+    # Sign the user_passport (inside build_user_details)
     return_doc = {
-        "user_id": user_id,
-        "schema_version": 1,
-        "recovery_type": "standard",
-        "invitation_count": 0,
+        **build_user_details(user_id, json.loads(json_doc)),
         **security_token_doc,
-        passport: passport
     }
     # Delete the pin from Redis
     await redis.delete(f"otp_{phone_number}")
@@ -267,7 +261,7 @@ async def create_user(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid user ID in token")
     
     salt, password_hash = hash_password(password=payload.password)
-    user = UserAccount(
+    account = UserAccount(
             _id=user_id,
             password=password_hash,
             salt=salt,
@@ -280,39 +274,107 @@ async def create_user(
             schema_version=1,
             encrypted_blob=payload.encrypted_blob
         )
-    json_doc = json.dumps(user.model_dump(UserAccount))
+    json_doc = json.dumps(account.model_dump())
         
     
     
     await redis.hset("users", user_id, json_doc)
     
-    # Also encrypt this data for the user to store 
-    security_token_doc = await create_encrypted_token(password=user.password, details=user.model_dump(UserAccount))
+    # Also encrypt this data for the user to store. Keyed with the PLAINTEXT
+    # password so the client can decrypt it (see create-new-user-postprocess).
+    security_token_doc = await create_encrypted_token(password=payload.password, details=account.model_dump())
     
     return_doc = {
-            "user_id": user_id,
-            "schema_version": 1,
-            "recovery_type": "standard",
-            "invitation_count": 0,
-            **security_token_doc
+            **build_user_details(user_id, json.loads(json_doc)),
+            **security_token_doc,
     }
         
     return return_doc
 
-async def account_recovery(blob:str, user_id: str, password: str, redis):
-    # First decrypt the blob
-    document= await decrypt_token(token=blob, password=password)
-    
-    if document.get("user_id") != user_id:
+
+def build_user_details(user_id: str, user_doc: dict) -> dict:
+    """The document every user gets back about their own account.
+
+    Signup hands this out directly; /get-details rebuilds it for a user who
+    signed in from another app and never saw the signup response. The
+    security_token (a JWE of the whole account, keyed with the user's
+    plaintext password) is added by the caller, since it must be minted
+    fresh for the password that was just supplied.
+    """
+    return {
+        "user_id": user_id,
+        "schema_version": int(user_doc.get("schema_version", 1)),
+        "recovery_type": user_doc.get("recovery_type", RecoveryPolicy.STANDARD.value),
+        "invitation_count": int(user_doc.get("invitation_count", 0)),
+        "passport": sign_user_id(user_id),
+    }
+
+
+class UserDetailsRequest(BaseModel):
+    password: str = Field(
+        ...,
+        min_length=8,
+        max_length=20,
+        description=(
+            "The account password. The encrypted security_token is keyed with "
+            "it, so we cannot rebuild it without it."
+        ),
+    )
+
+
+@router.post("/get-details", response_model=ReturnUserCreate)
+async def get_details(
+    payload: UserDetailsRequest,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """Hand back everything signup gave, to a user who already has an account.
+
+    Signing in from a second app returns only tokens, so that app never
+    learns the user_id, recovery policy, schema version, invitation quota,
+    passport signature or the encrypted recovery token. This route closes
+    that gap: with a valid access token plus the account password it
+    returns the exact same document /create-new-user-postprocess does.
+    """
+    user_id = user.get("sub")
+    raw_doc = await redis.hget("users", user_id)
+    if not raw_doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+
+    user_doc = json.loads(raw_doc)
+
+    if not verify_password(payload.password, user_doc["salt"], user_doc["password"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
+    security_token_doc = await create_encrypted_token(
+        password=payload.password, details=user_doc
+    )
+
+    return {
+        **build_user_details(user_id, user_doc),
+        **security_token_doc,
+    }
+
+async def account_recovery(blob:str, user_id: str, password: str, redis):
+    document = await decrypt_token(token=blob, password=password)
+    # The payload is the UserAccount document. It has been serialised a few
+    # different ways over time, so accept every spelling of the id and store
+    # it back under the "_id" alias the rest of the app expects.
+    recovered_id = (
+        document.get("_id") or document.get("id") or document.get("user_id")
+    )
+    if recovered_id != user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    if "_id" not in document:
+        document["_id"] = recovered_id
+        document.pop("id", None)
+
     # Handle schema version here later. But now save it to redis but first check if document have a phone
+    pipe = redis.pipeline()
+    pipe.hset("users", recovered_id, json.dumps(document))
     if document.get("phone_number"):
-        phone_number = document.get("phone_number")
-        await redis.hset("users", phone_number,user_id, json.dumps(document))
-    else:
-        await redis.hset("users", user_id, json.dumps(document))
-    document = json.loads(document)
+        pipe.hset("phone_numbers", document["phone_number"], recovered_id)
+    await pipe.execute()
 
     return document
 
@@ -331,17 +393,21 @@ async def sign_in(
     # A user may not have user_id but have phone number
     
     # Check the user_id in Redis or phone number
-    user_phone = normalize_phone_number(user.phone_number)
+    user_id = None
+    raw_doc = None
     if user.user_id:
-        raw_doc = await redis.hget("users", user.user_id)
         user_id = user.user_id
+        raw_doc = await redis.hget("users", user_id)
     elif user.phone_number:
-        try:
-            user_id = await redis.hget("phone_numbers", user_phone)
+        user_phone = normalize_phone_number(user.phone_number)
+        user_id = await redis.hget("phone_numbers", user_phone)
+        if user_id:
             raw_doc = await redis.hget("users", user_id)
-        except:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-        
+    else:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
     if not raw_doc and not user.encrypted_document_blob:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
     if user.encrypted_document_blob:
@@ -354,13 +420,12 @@ async def sign_in(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     # Give the user access
-    
-    access_token = create_access_token(user_id=user_id, expires_minutes=24*60)  # Access token valid for 24 hours
-    refresh_token = create_refresh_token(user_id=user_id, expires_minutes=24*60*7)  # Refresh token valid for 7 days
-    
+    session = await issue_session(user_id, access_expires_minutes=24*60,
+                                  refresh_expires_minutes=24*60*7)
+
     return SignInReturn(
-        access_token=access_token,
-        refresh_token=refresh_token,
+        access_token=session["access_token"],
+        refresh_token=session["refresh_token"],
         expires=24*60*60  # 24 hours in seconds
     )
         
@@ -421,23 +486,23 @@ async def sign_in_exchange(
     
 
 @router.post("/refresh", response_model=SignInReturn)
-async def sign_in(
-    user: str = Depends(verify_refresh_token),
-    ):
-    if not user:
+async def refresh_session(
+    payload: dict = Depends(verify_refresh_token),
+):
+    """Rotate the session.
+
+    verify_refresh_token only decodes; rotate_refresh_token burns the old
+    refresh row and issues a new pair, and raises 401 if the old one comes
+    back a second time (reuse) or the session was revoked.
+    """
+    if not payload:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
-    
-    # if _change.expired == True and not _change.password:
-    #     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password required to change expired token")
-    # Handle this area later on. If someone tries to change password when their token has not really expired inform everyone on their contact list that they have changed. 
-    # No database used just create access token for this user
-    user_id = user.get("user_id")
-    access_token = create_access_token(user_id=user_id, expires_minutes=24*60)  # Access token valid for 24 hours
-    refresh_token = create_refresh_token(user_id=user_id, expires_minutes=24*60*7)  # Refresh token valid for 7 days
+
+    session = await rotate_refresh_token(payload)
 
     return SignInReturn(
-        access_token=access_token,
-        refresh_token=refresh_token,
+        access_token=session["access_token"],
+        refresh_token=session["refresh_token"],
         expires=24*60*60  # 24 hours in seconds
     )
 
@@ -483,12 +548,12 @@ async def server_entry(
     if not confirm:
         raise HTTPException(status_code=403, detail="Invalid passport")
     
-    access_token = create_access_token(user_id=passport.user_id, expires_minutes=24*60)  # Access token valid for 24 hours
-    refresh_token = create_refresh_token(user_id=passport.user_id, expires_minutes=24*60*7)  # Refresh token valid for 7 days
-        
+    session = await issue_session(passport.user_id, access_expires_minutes=24*60,
+                                  refresh_expires_minutes=24*60*7)
+
     return SignInReturn(
-            access_token=access_token,
-            refresh_token=refresh_token,
+            access_token=session["access_token"],
+            refresh_token=session["refresh_token"],
             expires=24*60*60  # 24 hours in seconds
         )
 # Make one more route where 2 users would submit their servers list and commonality would be shown. so that messages can flow through these other servers. then in the app add a table for server list so that messages can hop across multiple servers if one is down.
@@ -510,7 +575,7 @@ async def exchange_servers_add(
     
 
 class ConfirmServers(BaseModel):
-    user_id: str
+    user_id: str = Field(..., description="User id", max_length=40)
 @router.post("/exchange-servers", response_model=Servers)
 async def exchange_servers(
     servers: ConfirmServers,

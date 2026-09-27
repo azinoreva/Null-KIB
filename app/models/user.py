@@ -22,7 +22,7 @@ class RecoveryPolicy(str, Enum):
 # This information must sit in database.
 class UserAccount(BaseModel):
     id: str = Field(..., max_length=50, alias="_id")
-    phone_number: Optional[str] = Field
+    phone_number: Optional[str] = Field(None)
     recovery_type: RecoveryPolicy
     salt: str  # Salt used to hash password
     password: str # Hashed password

@@ -14,14 +14,22 @@ Two flavours:
   * encrypted (indices >= 1):  real X25519 + Ed25519 DH handshake, then
                                ratchet-encrypted chat, initiated between pairs
 
+Every bot also plays the server's connection routes: it claims the contact
+cards and Diffie-Hellman key drops sitting in its own inbox
+(/check_contact, /check_dh_drops), and pushes both its card and a DH key
+sealed to the target's X25519 public key into --target-user's inbox
+(/drop_contact, /dh-drop) rather than only texting them a share link.
+
 Usage:
     python scripts/auto_bot.py [--recipients id1,id2] [--bots 10] [--target-user <id>] [--run-for 300]
     python scripts/auto_bot.py --bots 3 --bypass-json data/bypass_secret.json --run-for 60
-    python scripts/auto_bot.py --bots 10 --target-user <main-id> --target-public-key <b64>
+    python scripts/auto_bot.py --bots 10 --target-user <main-id> --target-public-key <b64> \
+        --target-dh-public-key <b64>
 """
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import random
@@ -33,6 +41,7 @@ from pathlib import Path
 
 import httpx
 import redis.asyncio as aioredis
+from websockets.asyncio.client import connect as ws_connect
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -44,8 +53,10 @@ from kib_crypto import (  # noqa: E402
     gcm_decrypt,
     gcm_encrypt,
     generate_ephemeral_key_pair,
+    open_dh_drop,
     parse_bypass_secret,
     ratchet_initialize,
+    seal_for_peer,
     sign_exchange,
     verify_exchange,
     wire_decrypt,
@@ -54,6 +65,35 @@ from kib_crypto import (  # noqa: E402
 
 BASE_URL = os.getenv("BOT_BASE_URL", "http://127.0.0.1:8000")
 REDIS_URL = os.getenv("BOT_REDIS_URL", "redis://localhost:6379")
+DEFAULT_SERVER_ID = os.getenv("BOT_SERVER_ID", "server_2")
+WS_PING_SECONDS = 15
+
+
+def _ws_is_open(ws) -> bool:
+    """Is the socket still usable? websockets 14+ dropped is_closed."""
+    is_closed = getattr(ws, "is_closed", None)
+    if is_closed is not None:
+        return not is_closed
+    state = getattr(ws, "state", None)
+    if state is not None:
+        return str(state).endswith("OPEN")
+    return ws.close_code is None
+
+
+async def _ws_send_json(ws, payload) -> None:
+    """websockets 14+ only exposes send(); the JSON helpers are gone."""
+    send_json = getattr(ws, "send_json", None)
+    if send_json is not None:
+        await send_json(payload)
+    else:
+        await ws.send(json.dumps(payload))
+
+
+async def _ws_recv_json(ws):
+    recv_json = getattr(ws, "recv_json", None)
+    if recv_json is not None:
+        return await recv_json()
+    return json.loads(await ws.recv())
 
 PHONE_PREFIXES = ["70", "80", "81", "90", "91"]
 
@@ -272,10 +312,12 @@ CONTACT_BIOS = [
 
 CREATE_USER_PREPROCESS = "/api/create-new-user-preprocess"
 CREATE_USER_POSTPROCESS = "/api/create-new-user-postprocess"
+GET_DETAILS = "/api/get-details"
 SIGN_IN = "/api/sign-in"
-SUBSCRIBE = "/api/subscribe"
 MESSAGE = "/api/message"
+MESSAGE_WS = "/api/messages/ws"
 MESSAGES = "/api/messages"
+MESSAGES_ACK = "/api/messages/ack"
 PRESENCE = "/api/presence"
 UPDATES = "/api/updates"
 GET_UPDATES = "/api/get_updates"
@@ -285,6 +327,11 @@ COMMENT_TO_POST = "/api/comment_to_post"
 SEND_CONTACT = "/api/connections/send_contact"
 GET_CONTACT = "/api/connections/get_contact"
 SEND_CONTACT_REBOUND = "/api/connections/send_contact_rebound"
+DROP_CONTACT = "/api/connections/drop_contact"
+CHECK_CONTACT = "/api/connections/check_contact"
+DH_DROP = "/api/connections/dh-drop"
+CHECK_DH_DROPS = "/api/connections/check_dh_drops"
+CLEAR_DH_INBOX = "/api/connections/clear_dh_inbox"
 
 K_PROTOCOL_VERSION = 1
 
@@ -343,7 +390,7 @@ class AutoBot:
 
     def __init__(self, http: httpx.AsyncClient, logger: IncomingLogger,
                  phone: str, password: str, otp: str | None = None,
-                 crypto_dir: Path | None = None):
+                 crypto_dir: Path | None = None, server_id: str = DEFAULT_SERVER_ID):
         self.http = http
         self.logger = logger
         self.phone = phone
@@ -357,7 +404,6 @@ class AutoBot:
         self.conversation_for = {}
         self.sender_sequence = 0
         self.inbound: asyncio.Queue = asyncio.Queue()
-        self.last_event_id = None
         self.known_senders = set()
         self.peer_ids: set = set()
         self.crypto = CryptoState(crypto_dir or Path("data/crypto/bot"))
@@ -367,6 +413,14 @@ class AutoBot:
         self.public_key = ""  # replaced by the real Ed25519 key after register
         self.contact_url = None
         self.contact_key = None
+        # The user every bot pushes its contact card + DH key to, if any.
+        self.target_user: str | None = None
+        self.target_dh_public_key: str | None = None
+        self.details: dict | None = None  # last /get-details response
+        self.seen_dh_senders: set = set()
+        self.own_server_id = server_id
+        self.ws_send_lock = asyncio.Lock()
+        self.ws = None  # live /api/messages/ws connection, when connected
 
     @property
     def auth_headers(self) -> dict:
@@ -471,16 +525,225 @@ class AutoBot:
         self.refresh_token = doc["refresh_token"]
         return doc
 
+    async def get_details(self) -> dict:
+        """Fetch the account document signup handed out.
+
+        This is what a second app signs in and then calls: sign-in alone only
+        returns tokens, so without it the new install never learns its own
+        user_id, recovery policy, invitation quota, passport or the encrypted
+        security_token.
+        """
+        doc = await self._post(
+            GET_DETAILS,
+            {"password": self.password},
+            self.auth_headers,
+            label="get-details",
+        )
+        self.details = doc
+        if doc.get("user_id") and doc["user_id"] != self.user_id:
+            print(f"[details] server says user_id={doc['user_id']} "
+                  f"(we registered as {self.user_id})")
+        print(f"[details] recovery={doc.get('recovery_type')} "
+              f"schema={doc.get('schema_version')} "
+              f"invites={doc.get('invitation_count')} "
+              f"passport={str(doc.get('passport'))[:16]}... "
+              f"security_token={str(doc.get('security_token'))[:24]}...")
+        return doc
+
+    def contact_payload(self) -> dict:
+        """The contact card this bot hands out, including its X25519 DH key
+        so a peer can seal a dh drop back to it."""
+        return {
+            "nickname": random.choice(NICKNAMES),
+            "title": random.choice(CONTACT_TITLES),
+            "bio": random.choice(CONTACT_BIOS),
+            "public_key": self.public_key,
+            "dh_public_key": self.crypto.dh_public_key_b64,
+        }
+
+    async def drop_contact(self, recipient_id: str,
+                           expires_in: int = 3600) -> dict:
+        """Push our contact card straight into [recipient_id]'s inbox.
+
+        No shareable link, no messaging the URL over: the card lands in their
+        /check_contact inbox and is delivered exactly once.
+        """
+        resp = await self._post_raw(
+            DROP_CONTACT,
+            {
+                "recipient_id": recipient_id,
+                "contact": self.contact_payload(),
+                "expires_in": expires_in,
+            },
+            self.auth_headers,
+        )
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", DROP_CONTACT, resp.status_code, body)
+        resp.raise_for_status()
+        self.logger.log_outbox({
+            "kind": "contact_drop",
+            "recipient": recipient_id,
+            "ts": int(time.time()),
+        })
+        print(f"[contact] dropped card into {recipient_id}'s inbox")
+        return body
+
+    def peer_dh_public_key(self, peer_user_id: str) -> str | None:
+        """The peer's X25519 key, from their saved card (or the --target hint)."""
+        if peer_user_id == self.target_user and self.target_dh_public_key:
+            return self.target_dh_public_key
+        contact = self.crypto.contacts.get(peer_user_id) or {}
+        return contact.get("dh_public_key") or None
+
+    async def dh_drop(self, recipient_id: str,
+                      recipient_dh_public_key: str | None = None,
+                      expires_in: int = 3600) -> dict | None:
+        """Seal our X25519 public key to the recipient and drop it in their
+        /check_dh_drops inbox. The server only ever relays the sealed bytes.
+
+        Skipped (returns None) when we have no X25519 key for the recipient —
+        without theirs the box would be undecryptable, so there is no point
+        filling their inbox with garbage.
+        """
+        peer_key = recipient_dh_public_key or self.peer_dh_public_key(recipient_id)
+        if not peer_key:
+            print(f"[dh] no X25519 key on file for {recipient_id}, "
+                  f"skipping dh drop")
+            return None
+
+        dh_enc_key, dh_enc_nonce = seal_for_peer(
+            peer_key, self.crypto.dh_public_key_bytes
+        )
+        resp = await self._post_raw(
+            DH_DROP,
+            {
+                "recipient_id": recipient_id,
+                "dh_enc_key": dh_enc_key,
+                "dh_enc_nonce": dh_enc_nonce,
+                "expires_in": expires_in,
+            },
+            self.auth_headers,
+        )
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", DH_DROP, resp.status_code, body)
+        resp.raise_for_status()
+        self.logger.log_outbox({
+            "kind": "dh_drop",
+            "recipient": recipient_id,
+            "dh_enc_key": dh_enc_key,
+            "dh_enc_nonce": dh_enc_nonce,
+            "ts": int(time.time()),
+        })
+        print(f"[dh] dropped sealed X25519 key for {recipient_id}")
+        return body
+
+    async def push_to_target(self, recipient_id: str | None = None,
+                             expires_in: int = 3600) -> None:
+        """Send the selected user everything needed to start talking to us:
+        our contact card and a DH key sealed to their X25519 public key."""
+        target = recipient_id or self.target_user
+        if not target or target == self.user_id:
+            return
+        await self.drop_contact(target, expires_in=expires_in)
+        await self.dh_drop(target, expires_in=expires_in)
+
+    async def check_contact_inbox(self) -> list:
+        """Claim whatever contact cards were dropped for us. One shot: the
+        route clears the inbox in the same atomic step."""
+        resp = await self._post_raw(CHECK_CONTACT, {}, self.auth_headers)
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", CHECK_CONTACT, resp.status_code, body)
+        resp.raise_for_status()
+        return body.get("contacts", []) if isinstance(body, dict) else []
+
+    async def check_dh_inbox(self) -> list:
+        resp = await self._post_raw(CHECK_DH_DROPS, {}, self.auth_headers)
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", CHECK_DH_DROPS, resp.status_code, body)
+        resp.raise_for_status()
+        return body.get("dh_drops", []) if isinstance(body, dict) else []
+
+    async def clear_dh_inbox(self) -> dict:
+        resp = await self._post_raw(CLEAR_DH_INBOX, {}, self.auth_headers)
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", CLEAR_DH_INBOX, resp.status_code, body)
+        resp.raise_for_status()
+        return body if isinstance(body, dict) else {}
+
+    async def handle_dh_drop(self, drop: dict) -> None:
+        """Decrypt an inbound dh drop with our static X25519 key.
+
+        Recovering the sender's X25519 public key is the point of the drop:
+        it lets us complete the ECDH and, if we know their Ed25519 identity
+        key, run a real handshake instead of guessing.
+        """
+        sender = drop.get("sender_id")
+        if not sender or sender in self.seen_dh_senders:
+            return
+        self.seen_dh_senders.add(sender)
+
+        try:
+            sender_dh_public_key = open_dh_drop(
+                self.crypto.dh_private_key_bytes,
+                drop["dh_enc_key"],
+                drop.get("dh_enc_nonce"),
+            )
+        except Exception as exc:
+            print(f"[dh] could not open drop from {sender}: {exc}")
+            return
+
+        sender_dh_public_key = b64url_encode(sender_dh_public_key)
+        contact = dict(self.crypto.contacts.get(sender) or {})
+        contact["dh_public_key"] = sender_dh_public_key
+        self.crypto.save_contact(sender, contact)
+        self.peer_ids.add(sender)
+        self.known_senders.add(sender)
+        self.logger.log_inbox({
+            "event": "dh_drop",
+            "id": sender,
+            "data": json.dumps({"dh_public_key": sender_dh_public_key}),
+            "ts": int(time.time()),
+        })
+        print(f"[dh] <- {sender} dropped a sealed key "
+              f"({sender_dh_public_key[:16]}...)")
+
+        # If we have their identity key we can go straight for a handshake.
+        if contact.get("public_key"):
+            try:
+                await self.start_dh_handshake(sender)
+            except Exception as exc:
+                print(f"[dh] handshake with {sender} failed: {exc}")
+
+    async def poll_inboxes(self) -> None:
+        """One pass of the /check_contact + /check_dh_drops inbox sweep."""
+        for card in await self.check_contact_inbox():
+            try:
+                peer_id = self.save_contact_card(card)
+            except Exception as exc:
+                print(f"[contact] inbox card rejected: {exc}")
+                continue
+            self.logger.log_inbox({"event": "contact_card", "id": peer_id,
+                                   "data": json.dumps(card),
+                                   "ts": int(time.time())})
+            print(f"[contact] <- card from {peer_id} "
+                  f"({card.get('nickname')})")
+
+        for drop in await self.check_dh_inbox():
+            await self.handle_dh_drop(drop)
+
+    async def inbox_loop(self, interval: int) -> None:
+        while True:
+            try:
+                await self.poll_inboxes()
+            except httpx.HTTPError as exc:
+                print(f"[inbox] error: {exc}")
+            await asyncio.sleep(interval)
+
     async def share_contact(self, target_user: str | None = None) -> None:
         if not self.access_token:
             return
         payload = {
-            "contact": {
-                "nickname": random.choice(NICKNAMES),
-                "title": random.choice(CONTACT_TITLES),
-                "bio": random.choice(CONTACT_BIOS),
-                "public_key": self.public_key,
-            },
+            "contact": self.contact_payload(),
             "expires_in": 600,
             "one_time": False,
         }
@@ -496,6 +759,12 @@ class AutoBot:
         self.logger.log_outbox({"kind": "contact", "url": url or body,
                                 "ts": int(time.time())})
         print(f"[contact] shared card -> {url or body}")
+
+        # The shareable link only reaches someone who is told about it, so the
+        # selected user gets the card + a sealed DH key in their inbox instead
+        # (and as a message too, since that is what a real peer would do).
+        if target_user:
+            await self.push_to_target(target_user)
         if url and target_user:
             await self.send_message(
                 target_user, f"here's my contact card: {url}"
@@ -539,11 +808,22 @@ class AutoBot:
             raise RuntimeError(f"no identity public key on file for {user_id}")
         return b64url_decode(contact["public_key"])
 
+    def _server_id(self, recipient: str) -> str:
+        """Which server should receive this message.
+
+        The recipient's own server if we know it (from their contact card),
+        otherwise ours. The server forwards to a remote one and only xadds
+        locally when the two match.
+        """
+        contact = self.crypto.contacts.get(recipient) or {}
+        return contact.get("server_id") or self.own_server_id
+
     async def _send_raw_message(self, recipient: str, conversation_id: str,
                                 message_type: int, message: str,
                                 sender_sequence: int) -> None:
         payload = {
             "recipient_ids": [{"userId": recipient}],
+            "serverId": self._server_id(recipient),
             "messageId": str(uuid.uuid4()),
             "logicalId": str(uuid.uuid4()),
             "conversationId": conversation_id,
@@ -553,10 +833,7 @@ class AutoBot:
             "nonce": uuid.uuid4().hex,
             "senderSequence": sender_sequence,
         }
-        resp = await self._post_raw(MESSAGE, payload, self.auth_headers)
-        body = self._json_or_raw(resp)
-        self.logger.log_api("POST", MESSAGE, resp.status_code, body)
-        resp.raise_for_status()
+        await self._transmit(payload)
         self.logger.log_outbox({
             "kind": f"message_type_{message_type}",
             "recipient": recipient,
@@ -564,6 +841,38 @@ class AutoBot:
             "message": message,
             "ts": int(time.time()),
         })
+
+    async def _ws_send(self, payload: dict) -> bool:
+        """Serialize one frame onto the websocket. False if it is not usable."""
+        ws = self.ws
+        if ws is None or not _ws_is_open(ws):
+            return False
+        try:
+            async with self.ws_send_lock:
+                await _ws_send_json(ws, payload)
+            return True
+        except Exception as exc:
+            print(f"[ws] send failed ({exc})")
+            return False
+
+    async def _transmit(self, payload: dict) -> None:
+        """Send one Message document.
+
+        Prefers the /api/messages/ws socket and falls back to POST
+        /api/message whenever the socket is not up, so a reconnecting bot
+        never silently drops a message.
+        """
+        if self.ws is not None and _ws_is_open(self.ws):
+            if await self._ws_send(payload):
+                return
+            self.ws = None
+        await self._post_message(payload)
+
+    async def _post_message(self, payload: dict) -> None:
+        resp = await self._post_raw(MESSAGE, payload, self.auth_headers)
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", MESSAGE, resp.status_code, body)
+        resp.raise_for_status()
 
     async def send_type0(self, recipient: str, conversation_id: str,
                          payload_obj: dict) -> None:
@@ -593,6 +902,7 @@ class AutoBot:
             "title": card.get("title"),
             "bio": card.get("bio"),
             "public_key": card.get("public_key"),
+            "dh_public_key": card.get("dh_public_key"),
             "server_id": card.get("server_id"),
         })
         self.peer_ids.add(user_id)
@@ -611,14 +921,7 @@ class AutoBot:
         return self.contact_key
 
     async def send_contact_rebound(self, contact_key: str) -> None:
-        payload = {
-            "nickname": random.choice(NICKNAMES),
-            "title": random.choice(CONTACT_TITLES),
-            "bio": random.choice(CONTACT_BIOS),
-            "public_key": self.crypto.public_key_b64,
-            "avatar": "",
-            "contact_key": contact_key,
-        }
+        payload = {**self.contact_payload(), "contact_key": contact_key}
         resp = await self._post_raw(
             SEND_CONTACT_REBOUND, payload, self.auth_headers
         )
@@ -1173,67 +1476,55 @@ class AutoBot:
             if random.random() < 0.5:
                 await self.comment_on_update(update_id)
 
-    async def subscribe(self) -> None:
+    async def message_socket_loop(self) -> None:
+        """Hold the /api/messages/ws socket open.
+
+        The socket is the outbound transport: while it is connected, every
+        message this bot sends goes over it instead of a POST. It also keeps
+        the bot "online" server-side, which is what /api/presence reports.
+        Inbound messages arrive via GET /api/messages (the chat loop's poll),
+        so nothing is lost when this reconnects.
+        """
         while True:
             try:
-                headers = dict(self.auth_headers)
-                if self.last_event_id:
-                    headers["Last-Event-ID"] = self.last_event_id
-                async with self.http.stream(
-                    "GET", BASE_URL + SUBSCRIBE, headers=headers
-                ) as resp:
-                    if resp.status_code == 409:
-                        print("[sse] already connected elsewhere, retrying...")
-                        await asyncio.sleep(5)
-                        continue
-                    resp.raise_for_status()
-                    print("[sse] connected")
-                    buffer = []
-                    async for line in resp.aiter_lines():
-                        if line == "":
-                            evt = self._parse_sse_block(buffer)
-                            buffer = []
-                            if evt and evt.get("data"):
-                                await self._handle_event(evt)
-                        else:
-                            buffer.append(line)
-            except httpx.HTTPError as exc:
-                print(f"[sse] error: {exc}")
+                ws_url = BASE_URL.replace("http://", "ws://").replace(
+                    "https://", "wss://"
+                ) + MESSAGE_WS
+                auth = {"Authorization": f"Bearer {self.access_token}"}
+                async with ws_connect(ws_url, **self._ws_auth_kwargs(auth)) as ws:
+                    self.ws = ws
+                    print("[ws] connected")
+                    while True:
+                        # The server only pushes replies to what we send, so
+                        # this doubles as the keepalive that holds the
+                        # presence lease open.
+                        async with self.ws_send_lock:
+                            await _ws_send_json(ws, {"type": "ping"})
+                        reply = await _ws_recv_json(ws)
+                        if reply.get("type") == "pong":
+                            pass
+                        elif reply.get("error"):
+                            print(f"[ws] server error: {reply['error']}")
+                        await asyncio.sleep(WS_PING_SECONDS)
+            except Exception as exc:
+                self.ws = None
+                print(f"[ws] disconnected ({exc}), retrying...")
                 await asyncio.sleep(5)
 
     @staticmethod
-    def _parse_sse_block(lines: list) -> dict:
-        event = {}
-        for line in lines:
-            if line.startswith("event: "):
-                event["event"] = line[7:].strip()
-            elif line.startswith("data: "):
-                event["data"] = line[6:].strip()
-            elif line.startswith("id: "):
-                event["id"] = line[4:].strip()
-        return event
+    def _ws_auth_kwargs(headers: dict) -> dict:
+        """websockets renamed the header kwarg, so probe for the live one.
 
-    async def _handle_event(self, evt: dict) -> None:
-        self.logger.log_inbox({"event": evt.get("event"),
-                               "id": evt.get("id"),
-                               "data": evt.get("data"),
-                               "ts": int(time.time())})
-        print(f"[sse] event={evt.get('event')} id={evt.get('id')}")
-        if evt.get("event") == "message" and evt.get("data"):
-            try:
-                payload = json.loads(evt["data"])
-            except json.JSONDecodeError:
-                return
-            msg_id = payload.get("messageId")
-            sender = payload.get("sender_id")
-            self.last_event_id = evt.get("id")
-            if msg_id:
-                self.seen_messages.add(msg_id)
-            if sender:
-                self.known_senders.add(sender)
-                self.conversation_for[sender] = payload.get("conversation_id") \
-                    or self.conversation_for.get(sender)
-            await self.inbound.put(payload)
+        v14+ wants additional_headers; older releases want extra_headers, and
+        neither accepts the other's name.
+        """
+        try:
+            params = inspect.signature(ws_connect.__init__).parameters
+        except (TypeError, ValueError):
+            return {"additional_headers": headers}
+        if "additional_headers" in params:
+            return {"additional_headers": headers}
+        return {"extra_headers": headers}
 
     async def chat_loop(self, chat_interval: int) -> None:
         while True:
@@ -1253,7 +1544,8 @@ class AutoBot:
                 print(f"[chat] inbound error: {exc}")
 
     async def _process_inbox(self) -> None:
-        for message in await self.pull_inbox():
+        messages = await self.pull_inbox()
+        for message in messages:
             msg_id = message.get("messageId")
             if msg_id and msg_id in self.seen_messages:
                 continue
@@ -1262,10 +1554,27 @@ class AutoBot:
             sender = message.get("sender_id")
             if not sender:
                 continue
+            self.known_senders.add(sender)
+            self.conversation_for.setdefault(
+                sender, message.get("conversation_id") or sender
+            )
             try:
                 await self.dispatch_incoming(message)
             except Exception as exc:
                 print(f"[chat] inbox error: {exc}")
+
+        # Tell the server we have these durably so it stops serving them.
+        await self.ack_messages([m["messageId"] for m in messages
+                                 if m.get("messageId")])
+
+    async def ack_messages(self, message_ids: list) -> None:
+        if not message_ids:
+            return
+        resp = await self._post_raw(MESSAGES_ACK, message_ids, self.auth_headers)
+        body = self._json_or_raw(resp)
+        self.logger.log_api("POST", MESSAGES_ACK, resp.status_code, body)
+        if resp.is_error:
+            print(f"[chat] ack failed: {resp.status_code}")
 
     async def random_ping(self, recipients: list) -> None:
         candidates = set(recipients) | set(self.known_senders) | set(self.peer_ids)
@@ -1365,11 +1674,14 @@ class Coordinator:
 
             for bot in bots:
                 bot.peer_ids = {other.user_id for other in bots if other is not bot}
-                tasks.append(asyncio.create_task(bot.subscribe()))
+                tasks.append(asyncio.create_task(bot.message_socket_loop()))
                 tasks.append(asyncio.create_task(bot.chat_loop(self.args.chat_interval)))
                 tasks.append(asyncio.create_task(bot.updates_loop(self.args.updates_interval)))
                 tasks.append(asyncio.create_task(
                     bot.contact_loop(self.args.contact_interval, self.args.target_user)
+                ))
+                tasks.append(asyncio.create_task(
+                    bot.inbox_loop(self.args.inbox_interval)
                 ))
                 tasks.append(asyncio.create_task(self._ping_loop(bot, recipients)))
 
@@ -1384,15 +1696,23 @@ class Coordinator:
                         "title": "main account",
                         "bio": "",
                         "public_key": main_pk,
-                        "server_id": "",
+                        "dh_public_key": self.args.target_dh_public_key,
+                        "server_id": self.args.target_server_id,
                     })
                     bot.peer_ids.add(main_id)
                     bot.conversation_for[main_id] = main_id
                     tasks.append(asyncio.create_task(
                         bot.main_connect_loop(main_id, self.args.main_connect_interval)
                     ))
+                    # The target's X25519 key only lands on the bot now, so
+                    # push once straight away instead of waiting out the
+                    # first contact-interval tick with the dh drop skipped.
+                    try:
+                        await bot.push_to_target(main_id)
+                    except Exception as exc:
+                        print(f"[main] initial push to {main_id} failed: {exc}")
 
-            await asyncio.sleep(3)  # let SSE subscriptions stabilise
+            await asyncio.sleep(3)  # let the sockets and handshakes settle
 
             if self.args.handshake and len(bots) >= 3:
                 print("[handshake] exchanging cards + starting DH handshakes between "
@@ -1443,9 +1763,19 @@ class Coordinator:
         otp = self.args.otp if index == 0 else None
         crypto_dir = Path(self.args.data_dir) / "crypto" / f"bot{index}"
         bot = AutoBot(http, self.logger, phone, password, otp=otp,
-                      crypto_dir=crypto_dir)
+                      crypto_dir=crypto_dir, server_id=self.args.server_id)
+        bot.target_user = self.args.target_user
+        bot.target_dh_public_key = self.args.target_dh_public_key
         await bot.register()
         await bot.sign_in()
+
+        # This is the "logged in on a second app" path: sign-in only handed us
+        # tokens, so pull the account document the original signup gave.
+        try:
+            await bot.get_details()
+        except httpx.HTTPError as exc:
+            print(f"[details] get-details failed: {exc}")
+
         try:
             await bot.share_contact(target_user=self.args.target_user)
         except httpx.HTTPError as exc:
@@ -1464,10 +1794,12 @@ class Coordinator:
             "password": bot.password,
             "user_id": bot.user_id,
             "public_key": bot.public_key,
+            "dh_public_key": bot.crypto.dh_public_key_b64,
             "contact_url": bot.contact_url,
             "contact_key": bot.contact_key,
             "access_token": bot.access_token,
             "refresh_token": bot.refresh_token,
+            "details": bot.details,
             "crypto_dir": str(crypto_dir),
             "ts": int(time.time()),
         })
@@ -1487,6 +1819,13 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="KIB random chat auto-bot")
     parser.add_argument("--base-url", default=BASE_URL, help="API base URL")
     parser.add_argument("--redis-url", default=REDIS_URL, help="Redis URL for OTP")
+    parser.add_argument("--server-id", default=DEFAULT_SERVER_ID,
+                        help="the server_id this bot talks to (default: "
+                             f"{DEFAULT_SERVER_ID}); used as the serverId on "
+                             "outgoing messages")
+    parser.add_argument("--target-server-id",
+                        help="server_id of --target-user, so messages to them "
+                             "are forwarded if they are on a different server")
     parser.add_argument("--phone", help="phone number to use (default: random)")
     parser.add_argument("--password", help="password to use (default: random)")
     parser.add_argument("--otp", help="OTP pin (default: auto-read from Redis)")
@@ -1497,6 +1836,11 @@ def parse_args() -> argparse.Namespace:
                         help="Ed25519 public key (urlsafe base64) of --target-user, "
                              "the main account; when set every bot does an E2E "
                              "handshake + encrypted chat with it")
+    parser.add_argument("--target-dh-public-key",
+                        help="X25519 public key (urlsafe base64) of --target-user. "
+                             "Needed so /dh-drop can seal a Diffie-Hellman key to "
+                             "them; without it the contact card is still dropped "
+                             "but the dh drop is skipped")
     parser.add_argument("--main-connect-interval", type=int, default=60,
                         help="seconds between main-account E2E connect/ping attempts")
     parser.add_argument("--bots", type=int, default=10,
@@ -1508,6 +1852,9 @@ def parse_args() -> argparse.Namespace:
                         help="seconds between updates")
     parser.add_argument("--contact-interval", type=int, default=120,
                         help="seconds between contact card shares (default: 120 = 2 min)")
+    parser.add_argument("--inbox-interval", type=int, default=20,
+                        help="seconds between /check_contact + /check_dh_drops "
+                             "inbox sweeps (default: 20)")
     parser.add_argument("--run-for", type=int, default=0,
                         help="run for N seconds then exit (0 = forever)")
     parser.add_argument("--no-bypass", action="store_true",

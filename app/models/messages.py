@@ -82,6 +82,7 @@ class MessageEmit(BaseModel):
 
 class Message(BaseModel):
     recipient_ids: list[Recipients]  = Field(..., description="The IDs of the users to send the message to", max_length=1000)
+    serverId: str = Field(..., description="The server that should receive the message")
     messageId: str  = Field(..., description="The ID of the message", max_length=36)
     logicalId: str  = Field(..., description="The logical ID of the message", max_length=36)
     conversationId:str  = Field(..., description="The conversation id of the message usually the user_id", max_length=36)

@@ -1,117 +1,37 @@
-# app/routers/messages.py
-import uuid, os, asyncio
+import json
+import os
 from time import time
-from typing import Optional
-from redis.exceptions import ConnectionError, TimeoutError
+from typing import Any
+from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Header
-from fastapi.responses import StreamingResponse
-from starlette.status import HTTP_403_FORBIDDEN
+import httpx
+from fastapi import APIRouter, Body, Depends
 from redis.asyncio import Redis
 
 from app.models.messages import Message, MessageEmit
-from app.utility.auth import require_jwe_auth
 from app.utility._redis import get_redis_client
+from app.utility.auth import require_jwe_auth
 from app.utility.config import settings
-
-PRESENCE_TTL_SECONDS = int(os.environ.get("PRESENCE_TTL_SECONDS", "20"))
-SSE_BLOCK_MS = 15000  # how long each XREAD blocks waiting for new stream entries
 
 protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
 router = APIRouter(prefix="", tags=["messages"])
 
 STREAM_MAXLEN = 1000
-DB_MESSAGE_TTL_SECONDS = 60 * 60 * 24 * 7  # how long an unpulled message survives in the "db"
-
-
-def stream_key(user_id: str) -> str:
-    return f"stream:messages:{user_id}"
-
-
-def db_index_key(user_id: str) -> str:
-    return f"db:messages:index:{user_id}"
-
-
-def db_message_key(user_id: str, message_id: str) -> str:
-    return f"db:messages:{user_id}:{message_id}"
-
-
-@router.post("/message", response_model=dict)
-async def emit_message(
-    message: Message,
-    user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
-):
-    timestamp = int(time.time())
-    emit = MessageEmit(
-        recipient_ids=message.recipient_ids,
-        messageId=str(message.messageId),
-        logicalId=str(message.logicalId),
-        messageType=message.messageType,
-        conversationId=message.conversationId,
-        message=message.message,
-        messageOrder=message.messageOrder,
-        nonce=message.nonce,
-        timestamp=timestamp,
-        protocolVersion=protocol_version,
-        serverId=settings.server_id,
-        senderSequence=message.senderSequence,
-    )
-
-    payload = emit.model_dump_json()
-
-    pipe = redis.pipeline()
-    for recipient in message.recipient_ids:
-        # 1. Real-time transport — for anyone currently subscribed via SSE
-        pipe.xadd(
-            stream_key(recipient.userId),
-            {"payload": payload},
-            maxlen=STREAM_MAXLEN,
-            approximate=True,
-        )
-        # 2. Durable "db" copy — for pull/ack, independent of streams
-        pipe.set(db_message_key(recipient.userId, emit.messageId), payload, ex=DB_MESSAGE_TTL_SECONDS)
-        pipe.sadd(db_index_key(recipient.userId), emit.messageId)
-    await pipe.execute()
-
-    return {"message_sent": timestamp }
-
-
-
-def presence_key(user_id: str) -> str:
-    return f"online:{user_id}"
-
-
-
+DB_MESSAGE_TTL_SECONDS = 60 * 60 * 24 * 7
+MESSAGE_FORWARDER_URL = os.environ.get("MESSAGE_FORWARDER_URL", "xxxx")
+PRESENCE_TTL_SECONDS = int(os.environ.get("PRESENCE_TTL_SECONDS", "20"))
 ONLINE_ZSET = "online:users"
-
-
-
-
-    # app/routers/messages.py
-import uuid, os, asyncio
-from time import time
-from typing import Optional
-
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Header
-from fastapi.responses import StreamingResponse
-from starlette.status import HTTP_403_FORBIDDEN
-from redis.asyncio import Redis
-import redis.exceptions
-
-from app.models.messages import Message, MessageEmit
-from app.utility.auth import require_jwe_auth
-from app.utility._redis import get_redis_client
-from app.utility.config import settings
-
-PRESENCE_TTL_SECONDS = int(os.environ.get("PRESENCE_TTL_SECONDS", "20"))
-SSE_BLOCK_MS = 15000  # how long each XREAD blocks waiting for new stream entries
-
-protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
-router = APIRouter(prefix="", tags=["messages"])
-
-STREAM_MAXLEN = 1000
-DB_MESSAGE_TTL_SECONDS = 60 * 60 * 24 * 7  # how long an unpulled message survives in the "db"
+WEBSOCKET_MAX_CONNECTIONS = int(os.environ.get("WEBSOCKET_MAX_CONNECTIONS", "1000"))
+WEBSOCKET_ADMISSION_WINDOW_SECONDS = int(
+    os.environ.get("WEBSOCKET_ADMISSION_WINDOW_SECONDS", "10")
+)
+WEBSOCKET_ADMISSION_LIMIT = int(os.environ.get("WEBSOCKET_ADMISSION_LIMIT", "100"))
+WEBSOCKET_ADMISSION_DELAY_SECONDS = float(
+    os.environ.get("WEBSOCKET_ADMISSION_DELAY_SECONDS", "0.1")
+)
+WEBSOCKET_ACTIVE_KEY = "websocket:active"
+WEBSOCKET_ADMISSION_KEY = "websocket:admission"
+WEBSOCKET_USER_KEY_PREFIX = "websocket:user:"
 
 
 def stream_key(user_id: str) -> str:
@@ -126,20 +46,9 @@ def db_message_key(user_id: str, message_id: str) -> str:
     return f"db:messages:{user_id}:{message_id}"
 
 
-@router.post("/message", response_model=dict)
-async def emit_message(
-    message: Message,
-    user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
-):
-    # FIX: `time` was imported as the function (`from time import time`), not the
-    # module, so `time.time()` raised AttributeError. Call the imported function
-    # directly, same as everywhere else in this file.
-    timestamp = int(time())
-    user_id = user["sub"]
+def build_message_emit(message: Message, sender_id: str) -> MessageEmit:
     emit = MessageEmit(
-        recipient_ids=message.recipient_ids,
-        sender_id = user_id,
+        sender_id=sender_id,
         messageId=str(message.messageId),
         logicalId=str(message.logicalId),
         messageType=message.messageType,
@@ -147,55 +56,73 @@ async def emit_message(
         message=message.message,
         messageOrder=message.messageOrder,
         nonce=message.nonce,
-        timestamp=timestamp,
+        timestamp=int(time()),
         protocolVersion=protocol_version,
         serverId=settings.server_id,
         senderSequence=message.senderSequence,
     )
-
-    payload = emit.model_dump_json()
-
-    pipe = redis.pipeline()
-    for recipient in message.recipient_ids:
-        # 1. Real-time transport — for anyone currently subscribed via SSE
-        pipe.xadd(
-            stream_key(recipient.userId),
-            {"payload": payload},
-            maxlen=STREAM_MAXLEN,
-            approximate=True,
-        )
-        # 2. Durable "db" copy — for pull/ack, independent of streams
-        pipe.set(db_message_key(recipient.userId, emit.messageId), payload, ex=DB_MESSAGE_TTL_SECONDS)
-        pipe.sadd(db_index_key(recipient.userId), emit.messageId)
-    await pipe.execute()
-
-    return {"message_sent": timestamp}
+    return emit
 
 
-def presence_key(user_id: str) -> str:
-    return f"online:{user_id}"
+# ---------------------------------------------------------------------------
+# Presence
+#
+# One zset, scored with the time each connection's lease runs out. A member is
+# "online" while its score is in the future, so a crashed connection ages out
+# on its own and there is nothing to clean up.
+# ---------------------------------------------------------------------------
 
-
-ONLINE_ZSET = "online:users"
-
-# FIX: try_acquire_connection previously did a ZSCORE check then a separate ZADD
-# write — two round trips, so two concurrent /subscribe requests for the same
-# user_id could both pass the check before either write landed, both believing
-# they'd won the single-connection slot. This Lua script makes check-and-set
-# atomic on the Redis server side: it only sets the score if the member is
-# absent or its existing score has already expired (<= now).
+# Check-and-set in one round trip. Doing a ZSCORE and then a separate ZADD
+# would let two concurrent connections both pass the check before either write
+# landed, and both believe they hold the slot.
 _ACQUIRE_LUA = """
-local key = KEYS[1]
-local member = ARGV[1]
+local online_key = KEYS[1]
+local active_key = KEYS[2]
+local user_key = KEYS[3]
 local now = tonumber(ARGV[2])
 local new_score = tonumber(ARGV[3])
+local max_connections = tonumber(ARGV[4])
+local connection_id = ARGV[1]
+local user_id = ARGV[5]
 
-local existing = redis.call('ZSCORE', key, member)
+redis.call('ZREMRANGEBYSCORE', active_key, 0, now)
+redis.call('ZREMRANGEBYSCORE', online_key, 0, now)
+
+local existing = redis.call('ZSCORE', online_key, user_id)
 if existing and tonumber(existing) > now then
     return 0
 end
+if redis.call('ZCARD', active_key) >= max_connections then
+    return -1
+end
 
-redis.call('ZADD', key, new_score, member)
+redis.call('ZADD', active_key, new_score, connection_id)
+redis.call('ZADD', online_key, new_score, user_id)
+redis.call('SET', user_key, connection_id, 'EX', math.ceil(new_score - now))
+return 1
+"""
+
+_RELEASE_LUA = """
+local connection_id = ARGV[1]
+if redis.call('GET', KEYS[2]) == connection_id then
+    redis.call('DEL', KEYS[2])
+    redis.call('ZREM', KEYS[1], ARGV[2])
+    redis.call('ZREM', KEYS[3], connection_id)
+end
+return 1
+"""
+
+_ADMISSION_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window_start = now - tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', key, 0, window_start)
+if redis.call('ZCARD', key) >= limit then
+    return 0
+end
+redis.call('ZADD', key, now, ARGV[4])
+redis.call('EXPIRE', key, math.ceil(tonumber(ARGV[2])))
 return 1
 """
 
@@ -205,103 +132,128 @@ async def is_currently_online(redis: Redis, user_id: str, now: float) -> bool:
     return score is not None and score > now
 
 
-async def try_acquire_connection(redis: Redis, user_id: str) -> bool:
-    """
-    Returns True if this connection now owns the single slot for user_id.
-    Returns False if another live connection already holds it.
-    A stale entry left behind by a crashed connection (score already in
-    the past) is treated as free and gets taken over automatically.
+async def try_acquire_connection(redis: Redis, user_id: str) -> tuple[str | None, int]:
+    """Take the per-user and global connection slots.
 
-    Atomic server-side check-and-set (see _ACQUIRE_LUA) — avoids the race
-    where two concurrent callers could both pass a client-side ZSCORE check
-    before either ZADD write landed.
+    The result is (connection id, status): 1 means acquired, 0 means the user
+    already has a live socket, and -1 means the global cap is full.
     """
     now = time()
-    new_score = now + PRESENCE_TTL_SECONDS
-    result = await redis.eval(_ACQUIRE_LUA, 1, ONLINE_ZSET, user_id, now, new_score)
-    return bool(result)
+    connection_id = str(uuid4())
+    result = await redis.eval(
+        _ACQUIRE_LUA,
+        3,
+        ONLINE_ZSET,
+        WEBSOCKET_ACTIVE_KEY,
+        f"{WEBSOCKET_USER_KEY_PREFIX}{user_id}",
+        connection_id,
+        now,
+        now + PRESENCE_TTL_SECONDS,
+        WEBSOCKET_MAX_CONNECTIONS,
+        user_id,
+    )
+    return (connection_id if result == 1 else None, int(result))
 
 
-async def refresh_connection(redis: Redis, user_id: str):
-    await redis.zadd(ONLINE_ZSET, {user_id: time() + PRESENCE_TTL_SECONDS})
+async def refresh_connection(redis: Redis, user_id: str, connection_id: str) -> None:
+    expires_at = time() + PRESENCE_TTL_SECONDS
+    await redis.zadd(ONLINE_ZSET, {user_id: expires_at})
+    await redis.zadd(WEBSOCKET_ACTIVE_KEY, {connection_id: expires_at})
 
 
-async def release_connection(redis: Redis, user_id: str):
-    await redis.zrem(ONLINE_ZSET, user_id)
+async def release_connection(redis: Redis, user_id: str, connection_id: str) -> None:
+    await redis.eval(
+        _RELEASE_LUA,
+        3,
+        ONLINE_ZSET,
+        f"{WEBSOCKET_USER_KEY_PREFIX}{user_id}",
+        WEBSOCKET_ACTIVE_KEY,
+        connection_id,
+        user_id,
+    )
+
+
+async def admit_connection(redis: Redis) -> bool:
+    now = time()
+    return bool(
+        await redis.eval(
+            _ADMISSION_LUA,
+            1,
+            WEBSOCKET_ADMISSION_KEY,
+            now,
+            WEBSOCKET_ADMISSION_WINDOW_SECONDS,
+            WEBSOCKET_ADMISSION_LIMIT,
+            str(uuid4()),
+        )
+    )
 
 
 async def online_count(redis: Redis) -> int:
+    """How many users currently hold a live connection lease."""
     now = time()
     await redis.zremrangebyscore(ONLINE_ZSET, 0, now)  # prune anything expired
     return await redis.zcard(ONLINE_ZSET)
 
 
-@router.get("/subscribe")
-async def subscribe(
-    request: Request,
+async def forward_message(server_id: str, payload: str) -> None:
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        response = await client.post(
+            MESSAGE_FORWARDER_URL,
+            json={"serverId": server_id, "message": json.loads(payload)},
+        )
+        response.raise_for_status()
+
+
+async def deliver_message(
+    message: Message,
+    sender_id: str,
+    redis: Redis,
+) -> dict[str, Any]:
+    emit = build_message_emit(message, sender_id)
+    payload = emit.model_dump_json()
+    forwarded: list[str] = []
+    forward_errors: dict[str, str] = {}
+    pipe = redis.pipeline()
+
+    for recipient in message.recipient_ids:
+        pipe.set(
+            db_message_key(recipient.userId, emit.messageId),
+            payload,
+            ex=DB_MESSAGE_TTL_SECONDS,
+        )
+        pipe.sadd(db_index_key(recipient.userId), emit.messageId)
+
+        if message.serverId == settings.server_id:
+            pipe.xadd(
+                stream_key(recipient.userId),
+                {"payload": payload},
+                maxlen=STREAM_MAXLEN,
+                approximate=True,
+            )
+
+    await pipe.execute()
+    if message.serverId != settings.server_id:
+        try:
+            await forward_message(message.serverId, payload)
+            forwarded.append(message.serverId)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+            forward_errors[message.serverId] = str(exc)
+
+    return {
+        "messageId": emit.messageId,
+        "timestamp": emit.timestamp,
+        "forwarded": forwarded,
+        "forward_errors": forward_errors,
+    }
+
+
+@router.post("/message", response_model=dict)
+async def emit_message(
+    message: Message,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
-    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
 ):
-    user_id = user["sub"]
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    if not await try_acquire_connection(redis, user_id):
-        raise HTTPException(status_code=409, detail="Already connected elsewhere")
-
-    key = stream_key(user_id)
-    last_id = last_event_id or "$"
-
-    async def event_generator():
-        current_id = last_id
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-
-                # FIX: XREAD's BLOCK=SSE_BLOCK_MS tells *Redis* to hold the
-                # connection for up to 15s waiting on new entries. But the
-                # redis-py client also enforces its own client-side socket
-                # read timeout, independent of BLOCK. If that socket timeout
-                # is <= SSE_BLOCK_MS (or unset/low by default), the client
-                # gives up and raises TimeoutError before Redis's own BLOCK
-                # window elapses — which is routine, not fatal, and was
-                # previously uncaught, killing the whole SSE stream.
-                try:
-                    result = await redis.xread({key: current_id}, block=SSE_BLOCK_MS, count=50)
-                except ConnectionError or TimeoutError:
-                    await refresh_connection(redis, user_id)
-                    yield ": keepalive\n\n"
-                    continue
-
-                await refresh_connection(redis, user_id)
-
-                if not result:
-                    yield ": keepalive\n\n"
-                    continue
-
-                for _, entries in result:
-                    for entry_id, fields in entries:
-                        current_id = entry_id
-                        payload = fields.get("payload") or fields.get(b"payload")
-                        if isinstance(payload, bytes):
-                            payload = payload.decode("utf-8")
-                        if isinstance(entry_id, bytes):
-                            entry_id = entry_id.decode("utf-8")
-                        yield f"id: {entry_id}\nevent: message\ndata: {payload}\n\n"
-        finally:
-            await release_connection(redis, user_id)
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return await deliver_message(message, user["sub"], redis)
 
 
 @router.post("/presence")
@@ -323,25 +275,18 @@ async def pull_messages(
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
 ):
-    """
-    Reads from the Redis "db" (SET/index), not from the stream.
-    Returns everything currently stored for this user.
-    """
     user_id = user["sub"]
     message_ids = await redis.smembers(db_index_key(user_id))
     if not message_ids:
         return []
 
     message_ids = [mid.decode() if isinstance(mid, bytes) else mid for mid in message_ids]
-    keys = [db_message_key(user_id, mid) for mid in message_ids]
-    payloads = await redis.mget(keys)
-
-    results = []
-    for mid, payload in zip(message_ids, payloads):
-        if payload is None:
-            continue  # entry expired (TTL) but the id lingered in the index — skip it
-        results.append(MessageEmit.model_validate_json(payload))
-    return results
+    payloads = await redis.mget([db_message_key(user_id, mid) for mid in message_ids])
+    return [
+        MessageEmit.model_validate_json(payload)
+        for payload in payloads
+        if payload is not None
+    ]
 
 
 @router.post("/messages/ack")
@@ -350,19 +295,13 @@ async def ack_messages(
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
 ):
-    """
-    Client calls this after it has durably saved messages from GET /messages.
-    Deletes exactly those message_ids from the db (both the content keys and the index).
-    """
     if not message_ids:
         return {"deleted": 0}
 
     user_id = user["sub"]
     pipe = redis.pipeline()
-    for mid in message_ids:
-        pipe.delete(db_message_key(user_id, mid))
+    for message_id in message_ids:
+        pipe.delete(db_message_key(user_id, message_id))
     pipe.srem(db_index_key(user_id), *message_ids)
     results = await pipe.execute()
-
-    deleted_count = sum(1 for r in results[:-1] if r)  # count of DEL calls that actually removed something
-    return {"deleted": deleted_count}
+    return {"deleted": sum(1 for result in results[:-1] if result)}
