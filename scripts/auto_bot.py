@@ -9,14 +9,21 @@ opens an SSE subscription, then runs random chat + update loops.
 Two flavours:
   * legacy:                    plaintext chat + updates + contact-card sharing
   * encrypted (index 0):       "bypass" a DH handshake with a pasted secret
-                               from the app's sendMyContact() (contact_key /
+                               from the old sendMyContact() QR (contact_key /
                                symmetric_key / ratchet_state) — see --bypass-*
-  * encrypted (indices >= 1):  real X25519 + Ed25519 DH handshake, then
-                               ratchet-encrypted chat, initiated between pairs
+  * encrypted (indices >= 1):  the app's dh-drop flow, no message-type-0
+                               handshake at all. Per conversation a bot keeps
+                               a fresh ephemeral X25519 keypair, seals the
+                               ephemeral *public* key to the peer's static
+                               X25519 key, and /dh-drops it into the peer's
+                               inbox. When the peer's drop arrives
+                               (/check_dh_drops) both sides derive the shared
+                               secret via X25519 and ratchet up with the
+                               deterministic initiator identityId < contactId.
 
 Every bot also plays the server's connection routes: it claims the contact
 cards and Diffie-Hellman key drops sitting in its own inbox
-(/check_contact, /check_dh_drops), and pushes both its card and a DH key
+(/check_contact, /check_dh_drops), and pushes both its card and a dh drop
 sealed to the target's X25519 public key into --target-user's inbox
 (/drop_contact, /dh-drop) rather than only texting them a share link.
 
@@ -50,15 +57,11 @@ from kib_crypto import (  # noqa: E402
     b64url_decode,
     b64url_encode,
     derive_shared_secret,
-    gcm_decrypt,
-    gcm_encrypt,
     generate_ephemeral_key_pair,
     open_dh_drop,
     parse_bypass_secret,
     ratchet_initialize,
     seal_for_peer,
-    sign_exchange,
-    verify_exchange,
     wire_decrypt,
     wire_encrypt,
 )
@@ -407,9 +410,6 @@ class AutoBot:
         self.known_senders = set()
         self.peer_ids: set = set()
         self.crypto = CryptoState(crypto_dir or Path("data/crypto/bot"))
-        # conversationId -> {"dh": Future, "oknull": Future}: ephemeral waits
-        # used while a DH handshake we initiated is in flight.
-        self._pending_handshake: dict = {}
         self.public_key = ""  # replaced by the real Ed25519 key after register
         self.contact_url = None
         self.contact_key = None
@@ -595,25 +595,47 @@ class AutoBot:
         contact = self.crypto.contacts.get(peer_user_id) or {}
         return contact.get("dh_public_key") or None
 
-    async def dh_drop(self, recipient_id: str,
-                      recipient_dh_public_key: str | None = None,
-                      expires_in: int = 3600) -> dict | None:
-        """Seal our X25519 public key to the recipient and drop it in their
-        /check_dh_drops inbox. The server only ever relays the sealed bytes.
+    async def ensure_dh_conversation(self, recipient_id: str,
+                                     expires_in: int = 3600) -> dict | None:
+        """Make sure a pending dh-drop session exists toward [recipient_id].
+
+        Idempotent (app's ensureDhDropForContact: reuse the stored ephemeral
+        keypair, don't re-drop once drop_sent). Per conversation a fresh
+        ephemeral X25519 keypair is kept; it is the *ephemeral public* half
+        that gets sealed to the recipient's static X25519 key (from their
+        card or the --target-hint) and /dh-dropped into their inbox.
 
         Skipped (returns None) when we have no X25519 key for the recipient —
-        without theirs the box would be undecryptable, so there is no point
-        filling their inbox with garbage.
+        without theirs we could not seal a box they can actually open.
         """
-        peer_key = recipient_dh_public_key or self.peer_dh_public_key(recipient_id)
+        session = self.crypto.get_session(recipient_id) or {}
+        if session.get("status") == 2:
+            return None
+        peer_key = self.peer_dh_public_key(recipient_id)
         if not peer_key:
             print(f"[dh] no X25519 key on file for {recipient_id}, "
                   f"skipping dh drop")
             return None
+        if session.get("ephemeral_private_key") and session.get("drop_sent"):
+            return None
 
-        dh_enc_key, dh_enc_nonce = seal_for_peer(
-            peer_key, self.crypto.dh_public_key_bytes
-        )
+        if not session.get("ephemeral_private_key"):
+            ephemeral = generate_ephemeral_key_pair()
+            self.crypto.set_session(recipient_id, {
+                "ephemeral_private_key": b64url_encode(ephemeral["private_key"]),
+                "ephemeral_public_key": b64url_encode(ephemeral["public_key"]),
+                "status": 1,
+                "drop_sent": False,
+            })
+            session = self.crypto.get_session(recipient_id) or {}
+
+        # Same sealed payload the app drops: {"v":1,"e": <b64url eph pub>}.
+        payload = json.dumps({
+            "v": 1,
+            "e": session["ephemeral_public_key"],
+        }).encode("utf-8")
+        dh_enc_key, dh_enc_nonce = seal_for_peer(peer_key, payload)
+
         resp = await self._post_raw(
             DH_DROP,
             {
@@ -627,6 +649,8 @@ class AutoBot:
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", DH_DROP, resp.status_code, body)
         resp.raise_for_status()
+        session["drop_sent"] = True
+        self.crypto.set_session(recipient_id, session)
         self.logger.log_outbox({
             "kind": "dh_drop",
             "recipient": recipient_id,
@@ -634,7 +658,7 @@ class AutoBot:
             "dh_enc_nonce": dh_enc_nonce,
             "ts": int(time.time()),
         })
-        print(f"[dh] dropped sealed X25519 key for {recipient_id}")
+        print(f"[dh] dropped sealed ephemeral X25519 key for {recipient_id}")
         return body
 
     async def push_to_target(self, recipient_id: str | None = None,
@@ -645,7 +669,7 @@ class AutoBot:
         if not target or target == self.user_id:
             return
         await self.drop_contact(target, expires_in=expires_in)
-        await self.dh_drop(target, expires_in=expires_in)
+        await self.ensure_dh_conversation(target)
 
     async def check_contact_inbox(self) -> list:
         """Claim whatever contact cards were dropped for us. One shot: the
@@ -671,11 +695,14 @@ class AutoBot:
         return body if isinstance(body, dict) else {}
 
     async def handle_dh_drop(self, drop: dict) -> None:
-        """Decrypt an inbound dh drop with our static X25519 key.
+        """Complete a dh-drop from [sender] (mirrors the app's _processDrop).
 
-        Recovering the sender's X25519 public key is the point of the drop:
-        it lets us complete the ECDH and, if we know their Ed25519 identity
-        key, run a real handshake instead of guessing.
+        Unseals the drop with our static X25519 key, recovering the sender's
+        ephemeral public key. If we haven't dropped ours yet we make an
+        ephemeral keypair now and drop it ("not sent before" -> make ours,
+        drop, complete immediately). Then ECDH + ratchet with the
+        deterministic initiator identityId < contactId, and send the first
+        encrypted message, just like the app.
         """
         sender = drop.get("sender_id")
         if not sender or sender in self.seen_dh_senders:
@@ -683,36 +710,93 @@ class AutoBot:
         self.seen_dh_senders.add(sender)
 
         try:
-            sender_dh_public_key = open_dh_drop(
+            payload = open_dh_drop(
                 self.crypto.dh_private_key_bytes,
                 drop["dh_enc_key"],
                 drop.get("dh_enc_nonce"),
             )
+            sender_ephemeral = b64url_decode(json.loads(
+                payload.decode("utf-8"))["e"])
         except Exception as exc:
             print(f"[dh] could not open drop from {sender}: {exc}")
             return
 
-        sender_dh_public_key = b64url_encode(sender_dh_public_key)
-        contact = dict(self.crypto.contacts.get(sender) or {})
-        contact["dh_public_key"] = sender_dh_public_key
-        self.crypto.save_contact(sender, contact)
+        conversation_id = sender
         self.peer_ids.add(sender)
         self.known_senders.add(sender)
         self.logger.log_inbox({
             "event": "dh_drop",
             "id": sender,
-            "data": json.dumps({"dh_public_key": sender_dh_public_key}),
+            "data": json.dumps({
+                "ephemeral_public_key": b64url_encode(sender_ephemeral),
+            }),
             "ts": int(time.time()),
         })
-        print(f"[dh] <- {sender} dropped a sealed key "
-              f"({sender_dh_public_key[:16]}...)")
+        print(f"[dh] <- {sender} dropped an ephemeral key "
+              f"({b64url_encode(sender_ephemeral)[:16]}...)")
 
-        # If we have their identity key we can go straight for a handshake.
-        if contact.get("public_key"):
+        session = self.crypto.get_session(conversation_id) or {}
+        if session.get("status") == 2:
+            return  # already established
+
+        # We dropped first? Reuse. Otherwise create ours and drop it now.
+        await self.ensure_dh_conversation(sender)
+        session = self.crypto.get_session(conversation_id) or {}
+        if not session.get("ephemeral_private_key"):
+            return  # could not set up our side — nothing to derive with
+
+        shared_secret = derive_shared_secret(
+            b64url_decode(session["ephemeral_private_key"]),
+            sender_ephemeral,
+        )
+        # identityId.compareTo(contactId) < 0 — both sides compute the same.
+        initiator = self.user_id < sender
+
+        self.crypto.mark_session_established(
+            conversation_id, shared_secret, initiator=initiator
+        )
+        self._log_session(sender, shared_secret)
+        if self.crypto.get_ratchet(conversation_id) is None:
+            self.crypto.establish_ratchet(
+                conversation_id, shared_secret, initiator=initiator
+            )
+        print(f"[dh] session established with {sender} "
+              f"(initiator={initiator})")
+
+        # First message, exactly like the app's queued "hi".
+        if self.crypto.get_ratchet(conversation_id) is not None:
             try:
-                await self.start_dh_handshake(sender)
+                await self.send_encrypted(
+                    sender, "hi, session established via dh-drop",
+                    conversation_id=conversation_id,
+                )
             except Exception as exc:
-                print(f"[dh] handshake with {sender} failed: {exc}")
+                print(f"[dh] first message to {sender} failed: {exc}")
+
+    async def establish_with_peer(self, peer_id: str,
+                                  timeout: float = 30.0) -> bool:
+        """Block (bounded) until a dh-drop session with [peer_id] completes.
+
+        Keeps the pending ephemeral drop alive and sweeps the inbox until the
+        peer's drop lands and both sides ratchet up (status 2 + ratchet
+        present). Returns True on success, False on timeout.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            session = self.crypto.get_session(peer_id) or {}
+            if (session.get("status") == 2
+                    and self.crypto.get_ratchet(peer_id) is not None):
+                return True
+            await self.ensure_dh_conversation(peer_id)
+            await self.poll_inboxes()
+            session = self.crypto.get_session(peer_id) or {}
+            if (session.get("status") == 2
+                    and self.crypto.get_ratchet(peer_id) is not None):
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(1)
 
     async def poll_inboxes(self) -> None:
         """One pass of the /check_contact + /check_dh_drops inbox sweep."""
@@ -793,20 +877,9 @@ class AutoBot:
         return body
 
     # ------------------------------------------------------------------
-    # Encrypted chat: identity, contacts, sessions, ratchet, handshake.
+    # Encrypted chat: identity, contacts, sessions, ratchet, dh drops.
     # JSON files under data/<data_dir>/crypto/bot<N>/ (not secure storage).
     # ------------------------------------------------------------------
-
-    def _identity(self) -> dict:
-        if self.crypto.identity is None:
-            raise RuntimeError("identity not initialised for bot")
-        return self.crypto.identity
-
-    def _peer_public_key_bytes(self, user_id: str) -> bytes:
-        contact = self.crypto.contacts.get(user_id)
-        if not contact or not contact.get("public_key"):
-            raise RuntimeError(f"no identity public key on file for {user_id}")
-        return b64url_decode(contact["public_key"])
 
     def _server_id(self, recipient: str) -> str:
         """Which server should receive this message.
@@ -873,14 +946,6 @@ class AutoBot:
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", MESSAGE, resp.status_code, body)
         resp.raise_for_status()
-
-    async def send_type0(self, recipient: str, conversation_id: str,
-                         payload_obj: dict) -> None:
-        """Message type 0 (handshake / dh_exchange / confirmation)."""
-        await self._send_raw_message(
-            recipient, conversation_id, 0,
-            json.dumps(payload_obj), 0,
-        )
 
     async def get_contact_card(self, contact_key: str) -> dict:
         resp = await self._post_raw(
@@ -983,17 +1048,6 @@ class AutoBot:
         self.crypto.set_skipped(conversation_id, next_skipped)
         return plaintext
 
-    async def send_oknull(self, recipient: str, conversation_id: str,
-                          symmetric_key: bytes, reply: bool) -> None:
-        box = gcm_encrypt(symmetric_key, b"oknull")
-        await self.send_type0(recipient, conversation_id, {
-            "kind": "confirmation",
-            "reply": reply,
-            "nonce": b64url_encode(box["nonce"]),
-            "ciphertext": b64url_encode(box["ciphertext"]),
-            "mac": b64url_encode(box["mac"]),
-        })
-
     def _log_session(self, peer_id: str, symmetric_key: bytes) -> None:
         """Persist the shared symmetric key for [peer_id] to the outbox log
         and print it, so the key actually used to chat is recoverable."""
@@ -1005,231 +1059,6 @@ class AutoBot:
             "ts": int(time.time()),
         })
         print(f"[crypto] session symmetric_key with {peer_id}: {encoded}")
-
-    # ---- DH handshake (initiator side) ---------------------------------
-    async def start_dh_handshake(self, peer_user_id: str,
-                                 max_attempts: int = 5,
-                                 timeout: float = 15.0) -> bool:
-        """Full app-style handshake with [peer_user_id] as the initiator."""
-        contact = self.crypto.contacts.get(peer_user_id)
-        if not contact:
-            print(f"[handshake] no contact card for {peer_user_id}")
-            return False
-        peer_public_key = self._peer_public_key_bytes(peer_user_id)
-        conversation_id = peer_user_id
-        identity = self._identity()
-
-        ephemeral = generate_ephemeral_key_pair()
-        self.crypto.set_session(conversation_id, {
-            "ephemeral_private_key": b64url_encode(ephemeral["private_key"]),
-            "ephemeral_public_key": b64url_encode(ephemeral["public_key"]),
-            "status": 1,
-        })
-
-        signature = sign_exchange(
-            identity_private_key=b64url_decode(identity["private_key"]),
-            conversation_id=conversation_id,
-            local_identity_id=self.user_id,
-            peer_identity_id=peer_user_id,
-            local_identity_public_key=b64url_decode(identity["public_key"]),
-            peer_identity_public_key=peer_public_key,
-            local_ephemeral_public_key=ephemeral["public_key"],
-            peer_ephemeral_public_key=b"",
-            initiator=True,
-        )
-
-        loop = asyncio.get_running_loop()
-        pending = self._pending_handshake.setdefault(conversation_id, {
-            "dh": loop.create_future(),
-            "oknull": loop.create_future(),
-        })
-        dh_payload = {
-            "kind": "dh_exchange",
-            "ephemeral_public_key": b64url_encode(ephemeral["public_key"]),
-            "signature": b64url_encode(signature),
-        }
-
-        # --- Phase 1: exchange ephemeral keys ---
-        attempt, backoff = 0, 1.0
-        peer_ephemeral = None
-        while attempt < max_attempts:
-            attempt += 1
-            try:
-                await self.send_type0(peer_user_id, conversation_id, dh_payload)
-                peer_ephemeral = await asyncio.wait_for(
-                    pending["dh"], timeout
-                )
-                break
-            except (asyncio.TimeoutError, httpx.HTTPError):
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 10)
-        if peer_ephemeral is None:
-            raise RuntimeError(
-                f"DH key exchange with {peer_user_id} did not complete"
-            )
-
-        # Peer's signature was already verified in the inbound handler.
-        shared_secret = derive_shared_secret(
-            ephemeral["private_key"], peer_ephemeral
-        )
-        self.crypto.mark_session_established(
-            conversation_id, shared_secret, initiator=True
-        )
-        self._log_session(peer_user_id, shared_secret)
-
-        # --- Phase 2: oknull confirmation ---
-        attempt, backoff = 0, 1.0
-        confirmed = False
-        while attempt < max_attempts:
-            attempt += 1
-            try:
-                await self.send_oknull(
-                    peer_user_id, conversation_id, shared_secret, reply=False
-                )
-                await asyncio.wait_for(pending["oknull"], timeout)
-                confirmed = True
-                break
-            except (asyncio.TimeoutError, httpx.HTTPError):
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 10)
-        if not confirmed:
-            raise RuntimeError(
-                f"Oknull confirmation with {peer_user_id} did not complete"
-            )
-
-        self.crypto.establish_ratchet(conversation_id, shared_secret,
-                                      initiator=True)
-        self._pending_handshake.pop(conversation_id, None)
-        print(f"[handshake] established encrypted session with {peer_user_id}")
-        return True
-
-    # ---- DH exchange handling (responder + initiator completion) --------
-    async def _handle_dh_exchange(self, sender: str, conversation_id: str,
-                                  decoded: dict) -> None:
-        peer_ephemeral = b64url_decode(decoded["ephemeral_public_key"])
-        signature = b64url_decode(decoded["signature"])
-        identity = self._identity()
-        my_public_key = b64url_decode(identity["public_key"])
-        peer_public_key = self._peer_public_key_bytes(sender)
-
-        pending = self._pending_handshake.get(conversation_id)
-        if pending:
-            # We initiated this conversation: peer is replying.
-            session = self.crypto.get_session(conversation_id) or {}
-            my_ephemeral_private = b64url_decode(
-                session.get("ephemeral_private_key", ""))
-            my_ephemeral_public = b64url_decode(
-                session.get("ephemeral_public_key", ""))
-            if not verify_exchange(
-                public_key=peer_public_key,
-                signature=signature,
-                conversation_id=conversation_id,
-                local_identity_id=self.user_id,
-                peer_identity_id=sender,
-                local_identity_public_key=my_public_key,
-                peer_identity_public_key=peer_public_key,
-                local_ephemeral_public_key=my_ephemeral_public,
-                peer_ephemeral_public_key=peer_ephemeral,
-                peer_was_initiator=False,
-            ):
-                print(f"[handshake] dh reply sig failed from {sender}")
-                return
-            shared_secret = derive_shared_secret(
-                my_ephemeral_private, peer_ephemeral
-            )
-            self.crypto.mark_session_established(
-                conversation_id, shared_secret, initiator=True
-            )
-            if not pending["dh"].done():
-                pending["dh"].set_result(peer_ephemeral)
-            return
-
-        # We did not initiate: act as the responder.
-        existing = self.crypto.get_session(conversation_id) or {}
-        if existing.get("status") == 2:
-            print(f"[handshake] ignoring repeated dh_exchange from {sender}")
-            return
-        if not verify_exchange(
-            public_key=peer_public_key,
-            signature=signature,
-            conversation_id=conversation_id,
-            local_identity_id=self.user_id,
-            peer_identity_id=sender,
-            local_identity_public_key=my_public_key,
-            peer_identity_public_key=peer_public_key,
-            local_ephemeral_public_key=b"",
-            peer_ephemeral_public_key=peer_ephemeral,
-            peer_was_initiator=True,
-        ):
-            print(f"[handshake] dh initiator sig failed from {sender}")
-            return
-
-        ephemeral = generate_ephemeral_key_pair()
-        reply_signature = sign_exchange(
-            identity_private_key=b64url_decode(identity["private_key"]),
-            conversation_id=conversation_id,
-            local_identity_id=self.user_id,
-            peer_identity_id=sender,
-            local_identity_public_key=my_public_key,
-            peer_identity_public_key=peer_public_key,
-            local_ephemeral_public_key=ephemeral["public_key"],
-            peer_ephemeral_public_key=peer_ephemeral,
-            initiator=False,
-        )
-        shared_secret = derive_shared_secret(
-            ephemeral["private_key"], peer_ephemeral
-        )
-        self.crypto.mark_session_established(
-            conversation_id, shared_secret, initiator=False
-        )
-        self._log_session(sender, shared_secret)
-        self.crypto.establish_ratchet(conversation_id, shared_secret,
-                                      initiator=False)
-        await self.send_type0(sender, conversation_id, {
-            "kind": "dh_exchange",
-            "ephemeral_public_key": b64url_encode(ephemeral["public_key"]),
-            "signature": b64url_encode(reply_signature),
-        })
-        print(f"[handshake] replied to dh_exchange from {sender}")
-
-    async def _handle_confirmation(self, sender: str, conversation_id: str,
-                                   decoded: dict) -> None:
-        session = self.crypto.get_session(conversation_id)
-        symmetric_key = session.get("symmetric_key") if session else None
-        if symmetric_key is None:
-            return
-        try:
-            plaintext = gcm_decrypt(
-                symmetric_key,
-                b64url_decode(decoded["nonce"]),
-                b64url_decode(decoded["ciphertext"]),
-                b64url_decode(decoded["mac"]),
-            )
-        except Exception:
-            return
-        if plaintext != b"oknull":
-            return
-
-        if decoded.get("reply"):
-            pending = self._pending_handshake.get(conversation_id)
-            if pending and not pending["oknull"].done():
-                pending["oknull"].set_result(True)
-            if self.crypto.get_ratchet(conversation_id) is None:
-                self.crypto.establish_ratchet(
-                    conversation_id, symmetric_key,
-                    initiator=self._session_initiator(conversation_id),
-                )
-            return
-
-        # Init of symmetric key confirmed; as responder send the reply.
-        await self.send_oknull(
-            sender, conversation_id, symmetric_key, reply=True
-        )
-        if self.crypto.get_ratchet(conversation_id) is None:
-            self.crypto.establish_ratchet(
-                conversation_id, symmetric_key,
-                initiator=self._session_initiator(conversation_id),
-            )
 
     # ---- Bypass: complete an invite using the app's pasted secret ------
     async def run_bypass(self, secret: dict) -> None:
@@ -1295,8 +1124,9 @@ class AutoBot:
     async def dispatch_incoming(self, payload: dict) -> None:
         """Route one inbound message (from SSE or GET /messages).
 
-        Handles handshake payloads (type 0), encrypted content (type 1) and
-        falls back to the legacy plaintext behaviour otherwise.
+        Encrypted content (type 1) is decrypted; type-0 messages are ignored
+        (the app retired the DH handshake — sessions come from dh drops),
+        and anything else falls back to the legacy plaintext behaviour.
         """
         message_type = payload.get("messageType")
         sender = payload.get("sender_id")
@@ -1308,15 +1138,8 @@ class AutoBot:
             return
 
         if message_type == 0:
-            try:
-                decoded = json.loads(raw_message)
-            except json.JSONDecodeError:
-                return
-            kind = decoded.get("kind")
-            if kind == "dh_exchange":
-                await self._handle_dh_exchange(sender, conversation_id, decoded)
-            elif kind == "confirmation":
-                await self._handle_confirmation(sender, conversation_id, decoded)
+            # Stale dh_exchange/oknull envelopes from before the dh-drop flow:
+            # the app ignores these, so we do too.
             return
 
         if message_type == 1:
@@ -1600,22 +1423,25 @@ class AutoBot:
     async def main_connect_loop(self, main_id: str, interval: int) -> None:
         """Keep an E2E session alive with the main account.
 
-        While no session/ratchet exists it keeps sending dh_exchange requests
-        to [main_id]. Once established it periodically sends an encrypted ping
-        so the ratchet keeps advancing.
+        While no session/ratchet exists it keeps the dh drop pending and
+        sweeps the inbox until the main account's drop lands (no type-0
+        handshake anymore). Once established it periodically sends an
+        encrypted ping so the ratchet keeps advancing.
         """
         while True:
             try:
-                ratchet = self.crypto.get_ratchet(main_id)
                 session = self.crypto.get_session(main_id) or {}
-                if session.get("status") == 2 and ratchet is not None:
+                if (session.get("status") == 2
+                        and self.crypto.get_ratchet(main_id) is not None):
                     await self.send_encrypted(
                         main_id, random.choice(REPLIES),
                         conversation_id=main_id,
                     )
                     print(f"[main] encrypted ping sent to {main_id}")
                 else:
-                    connected = await self.start_dh_handshake(main_id)
+                    connected = await self.establish_with_peer(
+                        main_id, timeout=30
+                    )
                     if connected:
                         print(f"[main] E2E session established with {main_id}")
             except Exception as exc:
@@ -1712,11 +1538,11 @@ class Coordinator:
                     except Exception as exc:
                         print(f"[main] initial push to {main_id} failed: {exc}")
 
-            await asyncio.sleep(3)  # let the sockets and handshakes settle
+            await asyncio.sleep(3)  # let the sockets and drops settle
 
             if self.args.handshake and len(bots) >= 3:
-                print("[handshake] exchanging cards + starting DH handshakes between "
-                      "bot 1..N pairs")
+                print("[handshake] exchanging cards + establishing dh-drop "
+                      "sessions between bot 1..N pairs")
                 handshake_tasks = []
                 for i in range(1, len(bots) - 1, 2):
                     initiator = bots[i]
@@ -1727,13 +1553,22 @@ class Coordinator:
                         await initiator.fetch_and_save_contact(responder_key)
                         await responder.fetch_and_save_contact(initiator_key)
                         handshake_tasks.append(asyncio.create_task(
-                            initiator.start_dh_handshake(responder.user_id)
+                            initiator.establish_with_peer(responder.user_id)
+                        ))
+                        handshake_tasks.append(asyncio.create_task(
+                            responder.establish_with_peer(initiator.user_id)
                         ))
                     except Exception as exc:
                         print(f"[handshake] pair setup failed: {exc}")
                 if handshake_tasks:
                     await asyncio.gather(*handshake_tasks,
                                          return_exceptions=True)
+                for bot in bots:
+                    established = [c for c, s in bot.crypto.sessions.items()
+                                   if s.get("status") == 2]
+                    if established:
+                        print(f"[handshake] {bot.user_id} established: "
+                              f"{established}")
 
             print("=" * 60)
             for bot in bots:
