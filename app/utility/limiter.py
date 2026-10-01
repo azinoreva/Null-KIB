@@ -2,7 +2,7 @@ import time
 from app.utility.lua_script import Script as LUA_SCRIPT
 from app.utility._redis import get_redis_client
 from fastapi import HTTPException
-import time, json, uuid
+import time, json, uuid, hashlib
 from redis.exceptions import WatchError
 
 
@@ -56,7 +56,14 @@ class Limiter:
         ip = get_client_ip(request)
         ua = request.headers.get("user-agent", "")
 
-        return f"ip:{ip}:{hash(ua)}"
+        # Must be a stable digest, not the builtin hash(). String hashing is
+        # salted per process, so hash(ua) differs between uvicorn workers and
+        # across restarts -- which would give every worker its own private
+        # counter for the same client and multiply the effective limit by the
+        # worker count.
+        ua_hash = hashlib.sha256(ua.encode("utf-8")).hexdigest()[:16]
+
+        return f"ip:{ip}:{ua_hash}"
 
     async def hit(self, rule: str, request, endpoint: str):
         rules = self.parse_rule(rule)

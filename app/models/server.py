@@ -8,6 +8,10 @@ class MediaType(Enum):
     VIDEO = "video"
     AUDIO = "audio"
 
+class ServerType(Enum):
+    PRIVATE = "private"
+    PUBLIC = "public"
+
 class Media(BaseModel):
     url: str = Field(..., max_length = 150)
     size: int = Field(ge=100, le=10000) # in kilobytes
@@ -16,7 +20,7 @@ class Media(BaseModel):
 
 class Server(BaseModel):
     serverId: str
-    server_url: str
+    serverUrl: str
     serverName: str
     media: Optional[Media] = None
     maxPayload: int  # This is the maximum text length allowed for a message going to posts
@@ -26,6 +30,8 @@ class Server(BaseModel):
     annotated: bool
     disabled: bool = False
     location: Optional[str]
+    serverType: ServerType
+
 
 
     class Config:
@@ -43,6 +49,10 @@ class Server(BaseModel):
                 "colour": "#FFFFFF",
                 "about": "This is a test server",
                 "categories": ["general"],
+                "annotated":False,
+                "disabled": False,
+                "serverType": ServerType.PRIVATE
+
             }
         }
     
@@ -51,7 +61,7 @@ class ServerIn(BaseModel):
     server_url: str = Field(..., max_length=150)
     serverName: str = Field(..., max_length=100)
     media: Optional[Media] = None
-    maxPayload: int = Field(..., le=100000, default=10000) # This is the maximum text length allowed for a message going to
+    maxPayload: int = Field(10000, le=100000) # This is the maximum text length allowed for a message going to
     about: str = Field(..., max_length = 500)
     categories: Optional[List[Categories]] = None  # If none, everything goes
     annotated: bool
@@ -60,5 +70,6 @@ class ServerIn(BaseModel):
     otp: str = Field(..., max_length = 6, min_length = 6)
     phone: str = Field(..., max_length=16, min_length=12)
     ephemeral: bool
+    serverType: ServerType
 
     

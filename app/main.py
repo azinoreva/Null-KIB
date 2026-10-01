@@ -12,6 +12,11 @@ from app.utility.limiter import Limiter
 from app.utility._redis import get_redis_client, close_redis, init_redis
 from app.rules import rules
 from app.utility.config import settings
+from app.utility.peers import (
+    start_directory_refresh_loop,
+    start_socket_sweeper,
+    stop_all,
+)
 from app.routers import api_router
 
 
@@ -224,9 +229,14 @@ def create_app() -> FastAPI:
         await init_redis(settings.redis_url)
         app.state.redis = get_redis_client()
         logger.info("Startup: Redis initialized and stored on app.state.redis")
+        # Federation: pull the directory once so routing works for the very
+        # first message, then keep it warm on the daily loop.
+        await start_directory_refresh_loop(app.state.redis)
+        await start_socket_sweeper(app.state.redis)
 
     @app.on_event("shutdown")
     async def shutdown_event():
+        await stop_all()
         await close_redis()
         logger.info("Shutdown: Redis connection closed")
 

@@ -384,6 +384,7 @@ class SignInReturn(BaseModel):
     access_token: str
     refresh_token: str
     expires: int
+    user_id: str
 
 @router.post("/sign-in", response_model=SignInReturn)
 async def sign_in(
@@ -426,7 +427,8 @@ async def sign_in(
     return SignInReturn(
         access_token=session["access_token"],
         refresh_token=session["refresh_token"],
-        expires=24*60*60  # 24 hours in seconds
+        expires=24*60*60,  # 24 hours in seconds,
+        user_id=user_doc["user_id"]
     )
         
 

@@ -41,6 +41,14 @@ redis.call("SET", stage_key, stage)
 redis.call("SET", count_key, count)
 redis.call("SET", reset_key, reset)
 
+-- Expire everything at the moment the current window ends. Without this the
+-- three keys live forever, so every distinct path+identifier combination
+-- leaves permanent garbage behind that only FLUSHDB ever reclaims. Advancing a
+-- tier rewrites `reset`, so these deadlines track the window in force.
+redis.call("EXPIREAT", stage_key, reset)
+redis.call("EXPIREAT", count_key, reset)
+redis.call("EXPIREAT", reset_key, reset)
+
 return {1, stage}
 
 """

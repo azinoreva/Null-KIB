@@ -1,5 +1,5 @@
-import json
 import os
+import secrets
 from time import time
 from typing import Any
 from uuid import uuid4
@@ -8,17 +8,19 @@ import httpx
 from fastapi import APIRouter, Body, Depends
 from redis.asyncio import Redis
 
+from app.models.federation import FederationEnvelope
 from app.models.messages import Message, MessageEmit
 from app.utility._redis import get_redis_client
 from app.utility.auth import require_jwe_auth
 from app.utility.config import settings
+from app.utility.federation_crypto import sign_payload
+from app.utility.peers import get_peer, send_to_peer
 
 protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
 router = APIRouter(prefix="", tags=["messages"])
 
 STREAM_MAXLEN = 1000
 DB_MESSAGE_TTL_SECONDS = 60 * 60 * 24 * 7
-MESSAGE_FORWARDER_URL = os.environ.get("MESSAGE_FORWARDER_URL", "xxxx")
 PRESENCE_TTL_SECONDS = int(os.environ.get("PRESENCE_TTL_SECONDS", "20"))
 ONLINE_ZSET = "online:users"
 WEBSOCKET_MAX_CONNECTIONS = int(os.environ.get("WEBSOCKET_MAX_CONNECTIONS", "1000"))
@@ -173,16 +175,23 @@ async def release_connection(redis: Redis, user_id: str, connection_id: str) -> 
     )
 
 
-async def admit_connection(redis: Redis) -> bool:
+async def admit_connection(redis: Redis, key: str = WEBSOCKET_ADMISSION_KEY,
+                           limit: int = WEBSOCKET_ADMISSION_LIMIT) -> bool:
+    """
+    Sliding-window cap on how fast sockets may be opened.
+
+    `key` and `limit` are parameters so other socket families are admitted on
+    their own budget instead of competing with the user-facing one.
+    """
     now = time()
     return bool(
         await redis.eval(
             _ADMISSION_LUA,
             1,
-            WEBSOCKET_ADMISSION_KEY,
+            key,
             now,
             WEBSOCKET_ADMISSION_WINDOW_SECONDS,
-            WEBSOCKET_ADMISSION_LIMIT,
+            limit,
             str(uuid4()),
         )
     )
@@ -195,13 +204,69 @@ async def online_count(redis: Redis) -> int:
     return await redis.zcard(ONLINE_ZSET)
 
 
-async def forward_message(server_id: str, payload: str) -> None:
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        response = await client.post(
-            MESSAGE_FORWARDER_URL,
-            json={"serverId": server_id, "message": json.loads(payload)},
+async def forward_message(
+    server_id: str,
+    payload: str,
+    recipients: list,
+    redis: Redis,
+) -> dict[str, Any]:
+    """
+    Hand one message to the server named by `server_id`.
+
+    The destination is resolved from the cached directory rather than a single
+    hardcoded forwarder, so every peer has its own address and its own key.
+    """
+    peer = await get_peer(redis, server_id)
+    if peer is None:
+        return {"transport": None, "error": f"unknown server {server_id}"}
+
+    envelope = FederationEnvelope(
+        senderId=settings.server_id,
+        message=MessageEmit.model_validate_json(payload),
+        recipients=recipients,
+        timestamp=int(time()),
+        nonce=secrets.token_hex(16),
+        signature="",
+    )
+    envelope.signature = sign_payload(envelope.signing_payload())
+
+    try:
+        transport = await send_to_peer(peer, envelope, redis)
+        return {"transport": transport, "error": None}
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, RuntimeError) as exc:
+        return {"transport": None, "error": str(exc)}
+
+
+async def deliver_inbound(
+    emit: MessageEmit,
+    recipients: list,
+    redis: Redis,
+) -> int:
+    """
+    Land a message that arrived from another server.
+
+    Every recipient is local by definition, so unlike `deliver_message` this
+    always writes to the live stream. It deliberately has no forward branch:
+    an inbound message is delivered once and stops, which is what keeps a
+    message from bouncing between servers forever.
+    """
+    payload = emit.model_dump_json()
+    pipe = redis.pipeline()
+    for recipient in recipients:
+        pipe.set(
+            db_message_key(recipient.userId, emit.messageId),
+            payload,
+            ex=DB_MESSAGE_TTL_SECONDS,
         )
-        response.raise_for_status()
+        pipe.sadd(db_index_key(recipient.userId), emit.messageId)
+        pipe.xadd(
+            stream_key(recipient.userId),
+            {"payload": payload},
+            maxlen=STREAM_MAXLEN,
+            approximate=True,
+        )
+    await pipe.execute()
+    return len(recipients)
 
 
 async def deliver_message(
@@ -233,11 +298,13 @@ async def deliver_message(
 
     await pipe.execute()
     if message.serverId != settings.server_id:
-        try:
-            await forward_message(message.serverId, payload)
+        result = await forward_message(
+            message.serverId, payload, message.recipient_ids, redis
+        )
+        if result["error"] is None:
             forwarded.append(message.serverId)
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
-            forward_errors[message.serverId] = str(exc)
+        else:
+            forward_errors[message.serverId] = result["error"]
 
     return {
         "messageId": emit.messageId,
