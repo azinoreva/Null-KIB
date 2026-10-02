@@ -14,7 +14,7 @@ class Settings:
 	jwe_secret: str = os.getenv("JWE_SECRET", "")
 	jwe_issuer: str = os.getenv("JWE_ISSUER", "Null-Backend")
 	jwe_exp_minutes: int = int(os.getenv("JWE_EXP_MINUTES", "60"))
-	password_salt: str = os.getenv("PASSWORD_SALT", "")
+	salt: str = os.getenv("PASSWORD_SALT", "")
 	redis_url: str = os.getenv("REDIS_URL")
 	invitation_jws_key: str = os.getenv("INVITATION_JWS_KEY", "")
 	root_password: str = os.getenv("ROOT_PASSWORD", "")
