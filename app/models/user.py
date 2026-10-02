@@ -50,7 +50,6 @@ class UserAccount(BaseModel):
                 "schema_version": 1
             }
         }
-# A user must be more than 30 days before they can invite another user. This is to prevent abuse of the invitation system. The invitation count resets every 24 hours, allowing users to invite a limited number of new users each day.
 
 
 class SignIn(BaseModel):

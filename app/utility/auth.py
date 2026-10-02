@@ -15,6 +15,49 @@ import base64
 from functools import lru_cache
 from pathlib import Path
 
+
+import base64
+import hashlib
+import json
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from jwcrypto import jwe, jwk
+from jwcrypto.common import base64url_encode
+import jwt
+
+
+
+def _b64u_decode(data: str) -> bytes:
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+
+
+def verify_passport(passport: str) -> dict:
+    """Returns the payload if valid, otherwise raises ValueError."""
+    try:
+        payload_part, sig_part = passport.split(".")
+        payload_bytes = _b64u_decode(payload_part)
+        signature = bytes.fromhex(sig_part)
+        load_private_key().public_key().verify(signature, payload_bytes)
+        payload = json.loads(payload_bytes)
+    except (AttributeError, ValueError, InvalidSignature):
+        raise ValueError("invalid passport")
+
+    if payload.get("typ") != "passport" or payload.get("v") != 1:
+        raise ValueError("invalid passport")
+    if payload["exp"] < datetime.now(timezone.utc).timestamp():
+        raise ValueError("passport expired")
+
+    return payload
+
+
 bearer_scheme = HTTPBearer(auto_error=False)
 
 REFRESH_TTL_SECONDS = 24 * 60 * 60          # refresh lifetime
@@ -66,19 +109,6 @@ def sign_user_id(user_id):
         user_id = user_id.encode("utf-8")
     signature = load_private_key().sign(user_id)
     return signature.hex()
-
-
-def verify_user_id(user_id, signature_hex):
-    """Verify a user_id against a hex-encoded signature."""
-    if isinstance(user_id, str):
-        user_id = user_id.encode("utf-8")
-    signature = bytes.fromhex(signature_hex)
-    try:
-        load_public_key().verify(signature, user_id)
-        return True
-    except InvalidSignature:
-        return False
-
 
 def _get_jws_secret() -> str:
     if not settings.jwe_secret:

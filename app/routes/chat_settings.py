@@ -144,7 +144,6 @@ async def set_push_notification_token(
 class NotificationType( str, Enum):
     PING = "ping"
     MESSAGE = "message"
-    SERVER_MESSAGE = "server_message"
 
 class SentTo(BaseModel):
     user_id:str = Field(..., max_length=36)
@@ -190,15 +189,6 @@ async def send_push_notification(
         for token in notification_tokens:
             send_push(token, "Message",  message)
 
-    elif sent_to.notification_type == NotificationType.SERVER_MESSAGE:
-        if not sent_to.message:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Message cannot be empty for SERVER_MESSAGE notification type"
-            )
-        message = "Server message: {}".format(sent_to.message)
-        for token in notification_tokens:
-            send_push(token, "NULL Message", message)
     return {
         "status": "success",
         "message": "Notification sent successfully."
