@@ -5,13 +5,15 @@ from typing import Optional
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
 from app.utility._redis import get_redis_client
+from app.log import logger
 from app.utility.auth import issue_session, verify_passport
 from app.utility.config import settings
+from app.utility.limiter import allow_server_entry, get_client_ip
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
@@ -63,14 +65,21 @@ class SignInReturn(BaseModel):
 @router.post("/server-entry", response_model=ChallengeResponse)
 async def server_entry(
     passport: Passport,
+    request: Request,
     redis: Redis = Depends(get_redis_client),
 ):
-    # TODO: rate limit by forwarded IP + user_id using redis.
     # TODO: check invite_pin against redis and check server capacity.
     if settings.server_type == "private" and passport.invite_pin is None:
         raise HTTPException(status_code=403, detail="Invite pin required")
 
-    payload = verify_passport(passport.passport)
+    # verify_passport raises ValueError for a bad signature or an expired
+    # passport; both are a refusal to join, not a server fault, so answer 403
+    # instead of letting the exception escape as a 500.
+    try:
+        payload = verify_passport(passport.passport)
+    except ValueError as e:
+        logger.warning("Rejected passport at server-entry: %s", e)
+        raise HTTPException(status_code=403, detail="Invalid passport")
     if not payload:
         raise HTTPException(status_code=403, detail="Invalid passport")
 
@@ -79,6 +88,12 @@ async def server_entry(
 
     if user_id != passport.user_id:
         raise HTTPException(status_code=403, detail="Invalid passport")
+
+    if not await allow_server_entry(redis, user_id, get_client_ip(request)):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many authentication attempts. Try again later.",
+        )
 
     challenge_id = b64u_encode(secrets.token_bytes(32))
     challenge = secrets.token_bytes(32)

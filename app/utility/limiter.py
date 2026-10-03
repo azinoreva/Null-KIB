@@ -322,4 +322,16 @@ async def is_allowed(redis,phone_number: str, ip_address: str) -> tuple[bool, st
         return True, "Allowed"
 
 
+async def allow_server_entry(redis, user_id: str, ip_address: str) -> bool:
+    """Allow a limited number of challenge requests per IP/user pair."""
+    key_material = f"{ip_address}:{user_id}".encode("utf-8")
+    key = f"auth:server-entry:{hashlib.sha256(key_material).hexdigest()}"
+
+    pipe = redis.pipeline()
+    pipe.incr(key)
+    pipe.expire(key, 60)
+    request_count, _ = await pipe.execute()
+    return request_count <= 10
+
+
 

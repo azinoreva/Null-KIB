@@ -198,10 +198,39 @@ async def admit_connection(redis: Redis, key: str = WEBSOCKET_ADMISSION_KEY,
 
 
 async def online_count(redis: Redis) -> int:
-    """How many users currently hold a live connection lease."""
-    now = time()
-    await redis.zremrangebyscore(ONLINE_ZSET, 0, now)  # prune anything expired
-    return await redis.zcard(ONLINE_ZSET)
+	"""How many users currently hold a live connection lease."""
+	now = time()
+	await redis.zremrangebyscore(ONLINE_ZSET, 0, now)  # prune anything expired
+	return await redis.zcard(ONLINE_ZSET)
+
+
+async def pending_message_payloads(redis: Redis, user_id: str) -> list[str]:
+	"""Every message the server is still holding for [user_id].
+
+	This is the queue behind `GET /api/messages` and the body of what
+	`POST /api/messages/ack` drains: entries leave this set only once the
+	recipient has persisted them locally and acknowledged them. A socket uses
+	it on connect to flush whatever arrived while it was down.
+	"""
+	message_ids = await redis.smembers(db_index_key(user_id))
+	if not message_ids:
+		return []
+
+	ids = [mid.decode() if isinstance(mid, bytes) else mid for mid in message_ids]
+	payloads = await redis.mget([db_message_key(user_id, mid) for mid in ids])
+	return [payload for payload in payloads if payload is not None]
+
+
+async def stream_tail_id(redis: Redis, user_id: str) -> str:
+	"""The newest id in the user's stream, as an XREAD cursor.
+
+	Captured *before* the backlog is flushed so that anything written during
+	the flush is still replayed by the live reader. The overlap may re-send a
+	message the client already has; it acks by id, so a duplicate is harmless.
+	"""
+	last_id = await redis.xrevrange(stream_key(user_id), count=1)
+	return last_id[0][0] if last_id else "0-0"
+
 
 
 async def forward_message(
