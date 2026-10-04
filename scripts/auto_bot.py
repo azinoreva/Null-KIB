@@ -66,9 +66,9 @@ from kib_crypto import (  # noqa: E402
     wire_encrypt,
 )
 
-BASE_URL = os.getenv("BOT_BASE_URL", "http://127.0.0.1:8000")
+BASE_URL = os.getenv("BOT_BASE_URL", "http://127.0.0.1:5000")
 REDIS_URL = os.getenv("BOT_REDIS_URL", "redis://localhost:6379")
-DEFAULT_SERVER_ID = os.getenv("BOT_SERVER_ID", "server_2")
+DEFAULT_SERVER_ID = os.getenv("BOT_SERVER_ID", "K4m_lsBLJIkT")
 WS_PING_SECONDS = 15
 
 
