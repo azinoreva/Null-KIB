@@ -53,6 +53,7 @@ python scripts/auto_bot.py --bots 4 --handshake --run-for 120
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--base-url` | `http://127.0.0.1:5000` | API base URL |
+| `--auth-base-url` | `http://127.0.0.1:8000` | Account/auth service base URL |
 | `--redis-url` | `redis://localhost:6379` | Redis URL for OTP lookup |
 | `--phone` | random | Phone number (used for bot 0 only) |
 | `--password` | random | Password (used for bot 0 only) |

@@ -198,6 +198,10 @@ The authentication helper looks for `server_private_key.pem` and `server_public_
 
 Keep private key files out of source control and out of logs. Production deployments should prefer base64-encoded environment variables or a secret manager.
 
+User passports are verified with the Null Service public key, configured through
+`NULL_SERVICE_PUBLIC_KEY` or the local `null_service_public_key.pem` file. The
+server private key is not used for passport verification.
+
 ### 4. Create local environment settings
 
 Create a `.env` file in the repository root. A minimal development configuration is:
@@ -229,6 +233,7 @@ Add the server and federation key variables when keys are not stored beside the 
 | `ROOT_PASSWORD` | empty | Root bootstrap script input |
 | `SERVER_PRIVATE_KEY` | empty | Base64-encoded server Ed25519 private PEM |
 | `SERVER_PUBLIC_KEY` | empty | Base64-encoded server Ed25519 public PEM |
+| `NULL_SERVICE_PUBLIC_KEY` | empty | Base64-encoded Null Service Ed25519 public PEM used to verify user passports |
 | `SERVER_ID` | `server_2` | Local server identity |
 | `SERVER_NAME` | `Null-Official` | Local display name |
 | `SERVER_TYPE` | `public` | `public` or `private` entry behavior |

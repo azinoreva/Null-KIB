@@ -57,6 +57,7 @@ from kib_crypto import (  # noqa: E402
     b64url_decode,
     b64url_encode,
     derive_shared_secret,
+    ed25519_sign,
     generate_ephemeral_key_pair,
     open_dh_drop,
     parse_bypass_secret,
@@ -67,6 +68,7 @@ from kib_crypto import (  # noqa: E402
 )
 
 BASE_URL = os.getenv("BOT_BASE_URL", "http://127.0.0.1:5000")
+AUTH_BASE_URL = os.getenv("BOT_AUTH_BASE_URL", "http://127.0.0.1:8000")
 REDIS_URL = os.getenv("BOT_REDIS_URL", "redis://localhost:6379")
 DEFAULT_SERVER_ID = os.getenv("BOT_SERVER_ID", "K4m_lsBLJIkT")
 WS_PING_SECONDS = 15
@@ -335,6 +337,8 @@ CHECK_CONTACT = "/api/connections/check_contact"
 DH_DROP = "/api/connections/dh-drop"
 CHECK_DH_DROPS = "/api/connections/check_dh_drops"
 CLEAR_DH_INBOX = "/api/connections/clear_dh_inbox"
+SERVER_ENTRY = "/api/auth/server-entry"
+SERVER_CHALLENGE = "/api/auth/server-challenge"
 
 K_PROTOCOL_VERSION = 1
 
@@ -431,13 +435,15 @@ class AutoBot:
         return self.sender_sequence
 
     async def _post_raw(self, path: str, payload: dict,
-                        headers: dict | None = None) -> httpx.Response:
-        return await self.http.post(BASE_URL + path, json=payload,
+                        headers: dict | None = None,
+                        base_url: str = BASE_URL) -> httpx.Response:
+        return await self.http.post(base_url + path, json=payload,
                                     headers=headers or {})
 
     async def _post(self, path: str, payload: dict, headers: dict | None = None,
-                    label: str | None = None) -> dict:
-        resp = await self._post_raw(path, payload, headers)
+                    label: str | None = None,
+                    base_url: str = BASE_URL) -> dict:
+        resp = await self._post_raw(path, payload, headers, base_url)
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", path, resp.status_code, body)
         if label:
@@ -469,6 +475,7 @@ class AutoBot:
                     CREATE_USER_PREPROCESS,
                     {"phone_number": self.phone},
                     label="register",
+                    base_url=AUTH_BASE_URL,
                 )
                 break
             except httpx.HTTPError as exc:
@@ -483,6 +490,7 @@ class AutoBot:
                 raise
 
         pin = await self._resolve_otp(pre)
+        self.crypto.ensure_identity(self.phone)
         created = await self._post(
             CREATE_USER_POSTPROCESS,
             {
@@ -490,8 +498,10 @@ class AutoBot:
                 "pin": str(pin),
                 "password": self.password,
                 "encrypted_blob": f"#{self.password}#",
+                "public_key": self.crypto.public_key_b64,
             },
             label="register",
+            base_url=AUTH_BASE_URL,
         )
         self.user_id = created["user_id"]
         self.crypto.ensure_identity(self.user_id)
@@ -512,7 +522,8 @@ class AutoBot:
         except Exception as exc:
             print(f"[register] redis otp lookup failed: {exc}")
         raise RuntimeError(
-            "Could not obtain the OTP automatically. Pass --otp <pin>."
+            "Could not obtain the account OTP. Pass --otp <pin>, or set "
+            "BOT_REDIS_URL to the Redis instance used by the account service."
         )
 
     async def sign_in(self) -> dict:
@@ -520,6 +531,7 @@ class AutoBot:
             SIGN_IN,
             {"phone_number": self.phone, "password": self.password},
             label="sign-in",
+            base_url=AUTH_BASE_URL,
         )
         self.access_token = doc["access_token"]
         self.refresh_token = doc["refresh_token"]
@@ -535,9 +547,13 @@ class AutoBot:
         """
         doc = await self._post(
             GET_DETAILS,
-            {"password": self.password},
+            {
+                "password": self.password,
+                "public_key": self.public_key,
+            },
             self.auth_headers,
             label="get-details",
+            base_url=AUTH_BASE_URL,
         )
         self.details = doc
         if doc.get("user_id") and doc["user_id"] != self.user_id:
@@ -545,10 +561,36 @@ class AutoBot:
                   f"(we registered as {self.user_id})")
         print(f"[details] recovery={doc.get('recovery_type')} "
               f"schema={doc.get('schema_version')} "
-              f"invites={doc.get('invitation_count')} "
               f"passport={str(doc.get('passport'))[:16]}... "
               f"security_token={str(doc.get('security_token'))[:24]}...")
         return doc
+
+    async def enter_server(self) -> dict:
+        """Exchange the account passport for a token accepted by this server."""
+        passport = (self.details or {}).get("passport")
+        if not passport:
+            raise RuntimeError("Account details did not include a passport")
+
+        entry = await self._post(
+            SERVER_ENTRY,
+            {"passport_token": passport, "userId": self.user_id},
+            label="server-entry",
+        )
+        answer = ed25519_sign(
+            self.crypto.private_key_bytes(),
+            b64url_decode(entry["challenge"]),
+        )
+        tokens = await self._post(
+            SERVER_CHALLENGE,
+            {
+                "challenge_id": entry["challenge_id"],
+                "answer": b64url_encode(answer),
+            },
+            label="server-challenge",
+        )
+        self.access_token = tokens["access_token"]
+        self.refresh_token = tokens["refresh_token"]
+        return tokens
 
     def contact_payload(self) -> dict:
         """The contact card this bot hands out, including its X25519 DH key
@@ -1610,6 +1652,7 @@ class Coordinator:
             await bot.get_details()
         except httpx.HTTPError as exc:
             print(f"[details] get-details failed: {exc}")
+        await bot.enter_server()
 
         try:
             await bot.share_contact(target_user=self.args.target_user)
@@ -1653,6 +1696,8 @@ class Coordinator:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="KIB random chat auto-bot")
     parser.add_argument("--base-url", default=BASE_URL, help="API base URL")
+    parser.add_argument("--auth-base-url", default=AUTH_BASE_URL,
+                        help="account/auth service base URL")
     parser.add_argument("--redis-url", default=REDIS_URL, help="Redis URL for OTP")
     parser.add_argument("--server-id", default=DEFAULT_SERVER_ID,
                         help="the server_id this bot talks to (default: "
@@ -1713,6 +1758,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     args = parse_args()
     BASE_URL = args.base_url
+    AUTH_BASE_URL = args.auth_base_url
     REDIS_URL = args.redis_url
 
     try:

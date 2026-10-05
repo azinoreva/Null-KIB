@@ -35,6 +35,7 @@ class Settings:
 
 	server_private_key: str = os.getenv("SERVER_PRIVATE_KEY", "")
 	server_public_key: str = os.getenv("SERVER_PUBLIC_KEY", "")
+	null_service_public_key: str = os.getenv("NULL_SERVICE_PUBLIC_KEY", "")
 
 	server_type: str = os.getenv("SERVER_TYPE", "public")
 

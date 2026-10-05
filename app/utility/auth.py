@@ -45,7 +45,7 @@ def verify_passport(passport: str) -> dict:
         payload_part, sig_part = passport.split(".")
         payload_bytes = _b64u_decode(payload_part)
         signature = bytes.fromhex(sig_part)
-        load_private_key().public_key().verify(signature, payload_bytes)
+        load_null_service_public_key().verify(signature, payload_bytes)
         payload = json.loads(payload_bytes)
     except (AttributeError, ValueError, InvalidSignature):
         raise ValueError("invalid passport")
@@ -67,6 +67,7 @@ BLOCKLIST_TTL_SECONDS = 30 * 24 * 60 * 60   # passport jti block lifetime
 SERVER_KEY_DIR = Path(__file__).resolve().parent.parent.parent
 SERVER_PRIVATE_KEY_FILE = SERVER_KEY_DIR / "server_private_key.pem"
 SERVER_PUBLIC_KEY_FILE = SERVER_KEY_DIR / "server_public_key.pem"
+NULL_SERVICE_PUBLIC_KEY_FILE = SERVER_KEY_DIR / "null_service_public_key.pem"
 
 
 def _server_key_bytes(env_value: str, pem_path: Path, what: str) -> bytes:
@@ -100,6 +101,17 @@ def load_public_key():
     return serialization.load_pem_public_key(
         _server_key_bytes(settings.server_public_key, SERVER_PUBLIC_KEY_FILE,
                           "public key")
+    )
+
+
+@lru_cache(maxsize=1)
+def load_null_service_public_key():
+    return serialization.load_pem_public_key(
+        _server_key_bytes(
+            settings.null_service_public_key,
+            NULL_SERVICE_PUBLIC_KEY_FILE,
+            "Null Service public key",
+        )
     )
 
 
