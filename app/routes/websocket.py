@@ -118,7 +118,7 @@ async def message_websocket(websocket: WebSocket):
 				await websocket.send_json({"message": json.loads(payload)})
 			except (json.JSONDecodeError, TypeError):
 				# One malformed row must not take the connection down.
-				await websocket.send_json({"error": f"invalid queued message: {payload[:200]}"})
+				await websocket.send_json({"error": "invalid queued message"})
 
 	async def reader() -> None:
 		"""Frames the client sends: keepalives and outbound messages."""
@@ -131,8 +131,8 @@ async def message_websocket(websocket: WebSocket):
 				continue
 			try:
 				message = Message.model_validate(raw)
-			except Exception as exc:
-				await websocket.send_json({"error": f"invalid message: {exc}"})
+			except Exception:
+				await websocket.send_json({"error": "invalid message"})
 				continue
 			result = await deliver_message(message, user_id, redis)
 			await websocket.send_json({"message_sent": result})
@@ -158,7 +158,7 @@ async def message_websocket(websocket: WebSocket):
 		return
 	except Exception as exc:
 		try:
-			await websocket.send_json({"error": str(exc)})
+			await websocket.send_json({"error": "WebSocket request failed"})
 		except Exception:
 			pass
 	finally:

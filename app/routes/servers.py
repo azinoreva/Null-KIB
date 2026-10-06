@@ -17,6 +17,7 @@ from app.utility.config import settings
 from app.utility._redis import get_redis_client
 from app.utility.limiter import is_allowed, get_client_ip
 from app.models.server import Server, ServerIn  # ServerIn needs a new `email: EmailStr` field
+from app.log import logger
 
 
 router = APIRouter(prefix="", tags=["servers"])
@@ -106,7 +107,7 @@ def generate_otp() -> str:
 
 async def send_otp_email(email: str, otp: str, purpose: str) -> None:
     """Plug in your real email provider here."""
-    print(f"[DEV] OTP for {purpose} -> {email}: {otp}")
+    logger.info("OTP delivery requested purpose=%s", purpose)
 
 
 async def verify_otp(redis: Redis, key: str, supplied: str) -> None:

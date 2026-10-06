@@ -70,6 +70,10 @@ async def server_entry(
 ):
     # TODO: check invite_pin against redis and check server capacity.
     if settings.server_type == "private" and passport.invite_pin is None:
+        logger.warning(
+            "Server entry rejected request_id=%s reason=invite_required",
+            getattr(request.state, "request_id", "unknown"),
+        )
         raise HTTPException(status_code=403, detail="Invite pin required")
 
     # verify_passport raises ValueError for a bad signature or an expired
@@ -77,19 +81,34 @@ async def server_entry(
     # instead of letting the exception escape as a 500.
     try:
         payload = verify_passport(passport.passport)
-    except ValueError as e:
-        logger.warning("Rejected passport at server-entry: %s", e)
+    except ValueError:
+        logger.warning(
+            "Server entry rejected request_id=%s reason=invalid_passport",
+            getattr(request.state, "request_id", "unknown"),
+        )
         raise HTTPException(status_code=403, detail="Invalid passport")
     if not payload:
+        logger.warning(
+            "Server entry rejected request_id=%s reason=empty_passport",
+            getattr(request.state, "request_id", "unknown"),
+        )
         raise HTTPException(status_code=403, detail="Invalid passport")
 
     user_id = payload["sub"]
     public_key = payload["pub"]
 
     if user_id != passport.user_id:
+        logger.warning(
+            "Server entry rejected request_id=%s reason=passport_subject_mismatch",
+            getattr(request.state, "request_id", "unknown"),
+        )
         raise HTTPException(status_code=403, detail="Invalid passport")
 
     if not await allow_server_entry(redis, user_id, get_client_ip(request)):
+        logger.warning(
+            "Server entry rejected request_id=%s reason=rate_limited",
+            getattr(request.state, "request_id", "unknown"),
+        )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many authentication attempts. Try again later.",
@@ -110,6 +129,10 @@ async def server_entry(
         ex=CHALLENGE_TTL_SECONDS,
         nx=True,
     )
+    logger.info(
+        "Server entry challenge issued request_id=%s",
+        getattr(request.state, "request_id", "unknown"),
+    )
 
     return ChallengeResponse(
         challenge_id=challenge_id,
@@ -125,11 +148,16 @@ async def server_entry(
 @router.post("/server-challenge", response_model=SignInReturn)
 async def server_challenge(
     body: ChallengeAnswer,
+    request: Request,
     redis: Redis = Depends(get_redis_client),
 ):
     # GETDEL: fetch and delete in one step, so a challenge works only once.
     stored = await redis.getdel(f"null:auth:challenge:{body.challenge_id}")
     if stored is None:
+        logger.warning(
+            "Server challenge rejected request_id=%s reason=missing_or_expired",
+            getattr(request.state, "request_id", "unknown"),
+        )
         raise HTTPException(status_code=401, detail="Invalid or expired challenge")
 
     try:
@@ -141,12 +169,20 @@ async def server_challenge(
         )
         public_key.verify(b64u_decode(body.answer), challenge)
     except (InvalidSignature, KeyError, ValueError, TypeError):
+        logger.warning(
+            "Server challenge rejected request_id=%s reason=invalid_answer",
+            getattr(request.state, "request_id", "unknown"),
+        )
         raise HTTPException(status_code=401, detail="Invalid answer")
 
     session = await issue_session(
         user_id,
         access_expires_minutes=ACCESS_EXPIRES_MINUTES,
         refresh_expires_minutes=REFRESH_EXPIRES_MINUTES,
+    )
+    logger.info(
+        "Server challenge accepted request_id=%s session_issued=true",
+        getattr(request.state, "request_id", "unknown"),
     )
 
     return SignInReturn(

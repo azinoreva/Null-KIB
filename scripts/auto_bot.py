@@ -329,14 +329,14 @@ GET_UPDATES = "/api/get_updates"
 MARK_UPDATE_READ = "/api/mark_update_read"
 CHECK_UPDATE_PROGRESS = "/api/check_update_progress"
 COMMENT_TO_POST = "/api/comment_to_post"
-SEND_CONTACT = "/api/connections/send_contact"
-GET_CONTACT = "/api/connections/get_contact"
-SEND_CONTACT_REBOUND = "/api/connections/send_contact_rebound"
-DROP_CONTACT = "/api/connections/drop_contact"
-CHECK_CONTACT = "/api/connections/check_contact"
-DH_DROP = "/api/connections/dh-drop"
-CHECK_DH_DROPS = "/api/connections/check_dh_drops"
-CLEAR_DH_INBOX = "/api/connections/clear_dh_inbox"
+SEND_CONTACT = "/api/send_contact"
+GET_CONTACT = "/api/get_contact"
+SEND_CONTACT_REBOUND = "/api/send_contact_rebound"
+DROP_CONTACT = "/api/drop_contact"
+CHECK_CONTACT = "/api/check_contact"
+DH_DROP = "/api/dh-drop"
+CHECK_DH_DROPS = "/api/check_dh_drops"
+CLEAR_DH_INBOX = "/api/clear_dh_inbox"
 SERVER_ENTRY = "/api/auth/server-entry"
 SERVER_CHALLENGE = "/api/auth/server-challenge"
 
@@ -404,6 +404,8 @@ class AutoBot:
         self.password = password
         self.otp_override = otp
         self.user_id = None
+        self.auth_access_token = None
+        self.auth_refresh_token = None
         self.access_token = None
         self.refresh_token = None
         self.seen_messages = set()
@@ -428,6 +430,10 @@ class AutoBot:
 
     @property
     def auth_headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.auth_access_token}"}
+
+    @property
+    def server_headers(self) -> dict:
         return {"Authorization": f"Bearer {self.access_token}"}
 
     async def next_sender_sequence(self) -> int:
@@ -533,8 +539,8 @@ class AutoBot:
             label="sign-in",
             base_url=AUTH_BASE_URL,
         )
-        self.access_token = doc["access_token"]
-        self.refresh_token = doc["refresh_token"]
+        self.auth_access_token = doc["access_token"]
+        self.auth_refresh_token = doc["refresh_token"]
         return doc
 
     async def get_details(self) -> dict:
@@ -577,7 +583,7 @@ class AutoBot:
             label="server-entry",
         )
         answer = ed25519_sign(
-            self.crypto.private_key_bytes(),
+            self.crypto.private_key_bytes,
             b64url_decode(entry["challenge"]),
         )
         tokens = await self._post(
@@ -618,6 +624,7 @@ class AutoBot:
                 "expires_in": expires_in,
             },
             self.auth_headers,
+            base_url=AUTH_BASE_URL,
         )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", DROP_CONTACT, resp.status_code, body)
@@ -687,6 +694,7 @@ class AutoBot:
                 "expires_in": expires_in,
             },
             self.auth_headers,
+            base_url=AUTH_BASE_URL,
         )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", DH_DROP, resp.status_code, body)
@@ -716,21 +724,27 @@ class AutoBot:
     async def check_contact_inbox(self) -> list:
         """Claim whatever contact cards were dropped for us. One shot: the
         route clears the inbox in the same atomic step."""
-        resp = await self._post_raw(CHECK_CONTACT, {}, self.auth_headers)
+        resp = await self._post_raw(
+            CHECK_CONTACT, {}, self.auth_headers, base_url=AUTH_BASE_URL
+        )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", CHECK_CONTACT, resp.status_code, body)
         resp.raise_for_status()
         return body.get("contacts", []) if isinstance(body, dict) else []
 
     async def check_dh_inbox(self) -> list:
-        resp = await self._post_raw(CHECK_DH_DROPS, {}, self.auth_headers)
+        resp = await self._post_raw(
+            CHECK_DH_DROPS, {}, self.auth_headers, base_url=AUTH_BASE_URL
+        )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", CHECK_DH_DROPS, resp.status_code, body)
         resp.raise_for_status()
         return body.get("dh_drops", []) if isinstance(body, dict) else []
 
     async def clear_dh_inbox(self) -> dict:
-        resp = await self._post_raw(CLEAR_DH_INBOX, {}, self.auth_headers)
+        resp = await self._post_raw(
+            CLEAR_DH_INBOX, {}, self.auth_headers, base_url=AUTH_BASE_URL
+        )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", CLEAR_DH_INBOX, resp.status_code, body)
         resp.raise_for_status()
@@ -873,7 +887,9 @@ class AutoBot:
             "expires_in": 600,
             "one_time": False,
         }
-        resp = await self._post_raw(SEND_CONTACT, payload, self.auth_headers)
+        resp = await self._post_raw(
+            SEND_CONTACT, payload, self.auth_headers, base_url=AUTH_BASE_URL
+        )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", SEND_CONTACT, resp.status_code, body)
         resp.raise_for_status()
@@ -910,10 +926,10 @@ class AutoBot:
             await asyncio.sleep(interval)
 
     async def pull_inbox(self) -> list:
-        return await self._get(MESSAGES, self.auth_headers, label="inbox")
+        return await self._get(MESSAGES, self.server_headers, label="inbox")
 
     async def check_presence(self, user_ids: list) -> dict:
-        resp = await self._post_raw(PRESENCE, user_ids, self.auth_headers)
+        resp = await self._post_raw(PRESENCE, user_ids, self.server_headers)
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", PRESENCE, resp.status_code, body)
         return body
@@ -984,14 +1000,15 @@ class AutoBot:
         await self._post_message(payload)
 
     async def _post_message(self, payload: dict) -> None:
-        resp = await self._post_raw(MESSAGE, payload, self.auth_headers)
+        resp = await self._post_raw(MESSAGE, payload, self.server_headers)
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", MESSAGE, resp.status_code, body)
         resp.raise_for_status()
 
     async def get_contact_card(self, contact_key: str) -> dict:
         resp = await self._post_raw(
-            GET_CONTACT, {"contact_key": contact_key}, self.auth_headers
+            GET_CONTACT, {"contact_key": contact_key}, self.auth_headers,
+            base_url=AUTH_BASE_URL,
         )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", GET_CONTACT, resp.status_code, body)
@@ -1030,7 +1047,8 @@ class AutoBot:
     async def send_contact_rebound(self, contact_key: str) -> None:
         payload = {**self.contact_payload(), "contact_key": contact_key}
         resp = await self._post_raw(
-            SEND_CONTACT_REBOUND, payload, self.auth_headers
+            SEND_CONTACT_REBOUND, payload, self.auth_headers,
+            base_url=AUTH_BASE_URL,
         )
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", SEND_CONTACT_REBOUND, resp.status_code, body)
@@ -1268,7 +1286,7 @@ class AutoBot:
                 "media_type": random.choice(["image", "video", "audio"]),
                 "media_description": "random bot media",
             }
-        body = await self._post(UPDATES, payload, self.auth_headers, label="updates")
+        body = await self._post(UPDATES, payload, self.server_headers, label="updates")
         self.logger.log_outbox({"kind": "update", **body,
                                 "ts": int(time.time())})
         print(f"[updates] posted -> {body.get('update_id')} "
@@ -1279,7 +1297,7 @@ class AutoBot:
         payload = {"limit": limit}
         if categories:
             payload["categories"] = categories
-        resp = await self._post_raw(GET_UPDATES, payload, self.auth_headers)
+        resp = await self._post_raw(GET_UPDATES, payload, self.server_headers)
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", GET_UPDATES, resp.status_code, body)
         resp.raise_for_status()
@@ -1288,7 +1306,7 @@ class AutoBot:
     async def check_update_progress(self, update_id: str) -> dict:
         resp = await self._post_raw(CHECK_UPDATE_PROGRESS,
                                     {"update_id": update_id},
-                                    self.auth_headers)
+                                    self.server_headers)
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", CHECK_UPDATE_PROGRESS, resp.status_code, body)
         if resp.is_error:
@@ -1301,7 +1319,7 @@ class AutoBot:
             MARK_UPDATE_READ,
             {"update_id": update_id, "like": like, "follow": follow,
              "dislike": False, "unfollow": False},
-            self.auth_headers,
+            self.server_headers,
         )
         self.logger.log_api("POST", MARK_UPDATE_READ, resp.status_code,
                             self._json_or_raw(resp))
@@ -1314,7 +1332,7 @@ class AutoBot:
             COMMENT_TO_POST,
             {"update_id": update_id, "nickname": random.choice(NICKNAMES),
              "text": random.choice(REPLIES)},
-            self.auth_headers,
+            self.server_headers,
         )
         self.logger.log_api("POST", COMMENT_TO_POST, resp.status_code,
                             self._json_or_raw(resp))
@@ -1435,7 +1453,7 @@ class AutoBot:
     async def ack_messages(self, message_ids: list) -> None:
         if not message_ids:
             return
-        resp = await self._post_raw(MESSAGES_ACK, message_ids, self.auth_headers)
+        resp = await self._post_raw(MESSAGES_ACK, message_ids, self.server_headers)
         body = self._json_or_raw(resp)
         self.logger.log_api("POST", MESSAGES_ACK, resp.status_code, body)
         if resp.is_error:
@@ -1494,10 +1512,22 @@ class AutoBot:
 class Coordinator:
     def __init__(self, args: argparse.Namespace):
         self.args = args
+        if not self.args.target_user:
+            self.args.target_user = self._load_main_id(self.args.data_dir)
         self.logger = IncomingLogger(Path(args.data_dir))
         self.bypass_secret = None
         if args.bots and args.bots >= 1 and not args.no_bypass:
             self.bypass_secret = self._load_bypass(args)
+
+    @staticmethod
+    def _load_main_id(data_dir: str) -> str | None:
+        main_id_path = Path(data_dir) / "main_id.json"
+        try:
+            document = json.loads(main_id_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        identity_id = document.get("identity_id")
+        return identity_id if isinstance(identity_id, str) and identity_id else None
 
     @staticmethod
     def _load_bypass(args: argparse.Namespace) -> dict | None:
@@ -1677,6 +1707,8 @@ class Coordinator:
             "contact_key": bot.contact_key,
             "access_token": bot.access_token,
             "refresh_token": bot.refresh_token,
+            "auth_access_token": bot.auth_access_token,
+            "auth_refresh_token": bot.auth_refresh_token,
             "details": bot.details,
             "crypto_dir": str(crypto_dir),
             "ts": int(time.time()),
@@ -1710,8 +1742,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--password", help="password to use (default: random)")
     parser.add_argument("--otp", help="OTP pin (default: auto-read from Redis)")
     parser.add_argument("--recipients", help="comma separated user ids to message")
-    parser.add_argument("--target-user", default="a7c7a67f-97a44021-afbb-51e14fc2ce86",
-                        help="user_id every bot sends its contact card to")
+    parser.add_argument("--target-user",
+                        help="user_id every bot sends its contact card to; "
+                             "defaults to identity_id in data/main_id.json")
     parser.add_argument("--target-public-key",
                         help="Ed25519 public key (urlsafe base64) of --target-user, "
                              "the main account; when set every bot does an E2E "

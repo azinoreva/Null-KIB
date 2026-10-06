@@ -1,5 +1,7 @@
-import os, hashlib, json, asyncio, re
+import os, hashlib, json, asyncio, re, time
+from uuid import uuid4
 from fastapi import APIRouter, FastAPI, WebSocket, WebSocketDisconnect, HTTPException, status, Request
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
 import redis.asyncio as aioredis
 
@@ -7,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Scope, Receive, Send
 from pathlib import Path
-from app.log import logger
+from app.log import logger, redact
 from app.utility.limiter import Limiter
 from app.utility._redis import get_redis_client, close_redis, init_redis
 from app.rules import rules
@@ -28,6 +30,72 @@ class CustomTimeoutException(Exception):
 class CustomPayloadTooLargeException(Exception):
     """Internal exception to trigger a 413 response cleanly."""
     pass
+
+
+class RequestLoggingMiddleware:
+    """Log request lifecycle metadata without reading or logging request data."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "websocket":
+            path = scope.get("path", "")
+            try:
+                logger.info("WebSocket started path=%s", path)
+                await self.app(scope, receive, send)
+            except Exception:
+                logger.exception("Unhandled WebSocket error path=%s", path)
+                raise
+            finally:
+                logger.info("WebSocket ended path=%s", path)
+            return
+
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        supplied_request_id = request.headers.get("x-request-id", "")
+        request_id = (
+            supplied_request_id
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", supplied_request_id)
+            else uuid4().hex
+        )
+        request.state.request_id = request_id
+        started = time.perf_counter()
+        status_code = 500
+
+        async def tracking_send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracking_send)
+        except Exception:
+            logger.exception(
+                "Unhandled request error request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+                request_id,
+                request.method,
+                request.url.path,
+                status_code,
+                (time.perf_counter() - started) * 1000,
+            )
+            raise
+        finally:
+            logger.info(
+                "Request completed request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+                request_id,
+                request.method,
+                request.url.path,
+                status_code,
+                (time.perf_counter() - started) * 1000,
+            )
 
 
 class RateLimitMiddleware:
@@ -185,6 +253,7 @@ class BodySizeLimiter:
         try:
             await self.app(scope, limited_receive, tracking_send)
         except CustomTimeoutException:
+            logger.warning("Request body read timed out")
             if response_started:
                 # Too late to send a fresh response (e.g. mid SSE-stream).
                 # Let it propagate; Uvicorn logs it and drops the connection.
@@ -192,6 +261,7 @@ class BodySizeLimiter:
             response = JSONResponse({"detail": "Request timeout"}, status_code=408)
             await response(scope, receive, send)
         except CustomPayloadTooLargeException:
+            logger.warning("Request body exceeded configured size limit")
             if response_started:
                 raise
             response = JSONResponse({"detail": "Request too large"}, status_code=413)
@@ -212,6 +282,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(RequestLoggingMiddleware)
 
     # Middleware execution order runs from bottom-to-top
     app.add_middleware(
@@ -223,6 +294,44 @@ def create_app() -> FastAPI:
     app.add_middleware(BodySizeLimiter, max_size=20_000, timeout=5)
 
     app.include_router(api_router)
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(request: Request, exc: HTTPException):
+        logger.warning(
+            "HTTP error request_id=%s method=%s path=%s status=%s error_type=%s",
+            getattr(request.state, "request_id", "unknown"),
+            request.method,
+            request.url.path,
+            exc.status_code,
+            type(exc).__name__,
+        )
+        headers = dict(exc.headers or {})
+        return JSONResponse(status_code=exc.status_code, content={"detail": redact(exc.detail)}, headers=headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        logger.warning(
+            "Request validation failed request_id=%s method=%s path=%s error_count=%s",
+            getattr(request.state, "request_id", "unknown"),
+            request.method,
+            request.url.path,
+            len(exc.errors()),
+        )
+        return JSONResponse(status_code=422, content={"detail": redact(exc.errors())})
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception):
+        logger.exception(
+            "Unhandled application exception request_id=%s method=%s path=%s",
+            getattr(request.state, "request_id", "unknown"),
+            request.method,
+            request.url.path,
+            exc_info=exc,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": getattr(request.state, "request_id", "unknown")},
+        )
 
     @app.on_event("startup")
     async def startup_event():
