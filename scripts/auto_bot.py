@@ -27,6 +27,15 @@ cards and Diffie-Hellman key drops sitting in its own inbox
 sealed to the target's X25519 public key into --target-user's inbox
 (/drop_contact, /dh-drop) rather than only texting them a share link.
 
+Every card a bot hands out (share, drop or rebound) carries its server_id,
+so the peer knows which server to route replies back to; the dh drop also
+declares the bot's server in `servers`.
+
+Chat behaviour: bots never message themselves. Outgoing chat goes to the
+priority --target-user, and whenever that user answers the bot replies
+every time so the conversation keeps going — while the update loop and the
+inbox sweeps (contacts, dh drops, messages) keep running alongside.
+
 Usage:
     python scripts/auto_bot.py [--recipients id1,id2] [--bots 10] [--target-user <id>] [--run-for 300]
     python scripts/auto_bot.py --bots 3 --bypass-json data/bypass_secret.json --run-for 60
@@ -600,13 +609,15 @@ class AutoBot:
 
     def contact_payload(self) -> dict:
         """The contact card this bot hands out, including its X25519 DH key
-        so a peer can seal a dh drop back to it."""
+        so a peer can seal a dh drop back to it, and this bot's server_id so
+        the peer knows which server to route messages back to."""
         return {
             "nickname": random.choice(NICKNAMES),
             "title": random.choice(CONTACT_TITLES),
             "bio": random.choice(CONTACT_BIOS),
             "public_key": self.public_key,
             "dh_public_key": self.crypto.dh_public_key_b64,
+            "servers": [{"server_id": self.own_server_id}],
         }
 
     async def drop_contact(self, recipient_id: str,
@@ -692,6 +703,7 @@ class AutoBot:
                 "dh_enc_key": dh_enc_key,
                 "dh_enc_nonce": dh_enc_nonce,
                 "expires_in": expires_in,
+                "servers": [{"server_id": self.own_server_id}],
             },
             self.auth_headers,
             base_url=AUTH_BASE_URL,
@@ -844,7 +856,11 @@ class AutoBot:
             if (session.get("status") == 2
                     and self.crypto.get_ratchet(peer_id) is not None):
                 return True
-            await self.ensure_dh_conversation(peer_id)
+            # Only try to drop ours once we know the peer's X25519 key (from
+            # their card or the --target hint) — until then just keep
+            # sweeping the inbox, waiting for their card / dh key to land.
+            if self.peer_dh_public_key(peer_id):
+                await self.ensure_dh_conversation(peer_id)
             await self.poll_inboxes()
             session = self.crypto.get_session(peer_id) or {}
             if (session.get("status") == 2
@@ -903,19 +919,17 @@ class AutoBot:
         print(f"[contact] shared card -> {url or body}")
 
         # The shareable link only reaches someone who is told about it, so the
-        # selected user gets the card + a sealed DH key in their inbox instead
+        # priority user gets the card + a sealed DH key in their inbox instead
         # (and as a message too, since that is what a real peer would do).
-        if target_user:
-            await self.push_to_target(target_user)
-        if url and target_user:
-            await self.send_message(
-                target_user, f"here's my contact card: {url}"
-            )
-        elif url and self.peer_ids:
-            target = random.choice(list(self.peer_ids))
-            await self.send_message(
-                target, f"here's my contact card: {url}"
-            )
+        # Bots never message themselves and never scatter the link at random:
+        # every chat message goes to the priority user.
+        target = target_user or self.target_user
+        if target and target != self.user_id:
+            await self.push_to_target(target)
+            if url:
+                await self.send_message(
+                    target, f"here's my contact card: {url}"
+                )
 
     async def contact_loop(self, interval: int, target_user: str | None = None) -> None:
         while True:
@@ -1038,8 +1052,9 @@ class AutoBot:
 
     async def share_card_get_key(self) -> str:
         """Share the bot's own contact card and return the contact_key.
-        The key is used by a peer to get_contact() this bot's card."""
-        await self.share_contact(target_user=self.user_id)
+        The key is used by a peer to get_contact() this bot's card. The
+        share goes to the priority user (never to the bot itself)."""
+        await self.share_contact()
         if not self.contact_key:
             raise RuntimeError("share_contact did not return a contact_key")
         return self.contact_key
@@ -1212,7 +1227,7 @@ class AutoBot:
                     print(f"[chat:e2e] decrypt failed from {sender}: {exc}")
                     return
                 print(f"[chat:e2e] <- {sender}: {plaintext}")
-                if random.random() < 0.7:
+                if self._should_reply(sender):
                     await self.send_encrypted(
                         sender, random.choice(REPLIES),
                         conversation_id=conversation_id,
@@ -1242,10 +1257,15 @@ class AutoBot:
             print(f"[updates] type-37 update message from {sender} (logging only)")
             return
 
+    def _should_reply(self, sender: str) -> bool:
+        """Reply to the priority user every time — when they answer, the
+        conversation keeps going. Other peers keep the casual 70% chance."""
+        return sender == self.target_user or random.random() < 0.7
+
     async def _maybe_reply_text(self, sender: str, conversation_id: str,
                                 text: str) -> None:
         print(f"[chat] <- {sender}: {text}")
-        if random.random() < 0.7:
+        if self._should_reply(sender):
             await self.send_message(
                 sender, random.choice(REPLIES),
                 conversation_id=conversation_id,
@@ -1460,14 +1480,20 @@ class AutoBot:
             print(f"[chat] ack failed: {resp.status_code}")
 
     async def random_ping(self, recipients: list) -> None:
-        candidates = set(recipients) | set(self.known_senders) | set(self.peer_ids)
-        candidates.discard(self.user_id)
-        if not candidates:
-            return
-        presence = await self.check_presence(list(candidates))
-        available = [c for c in candidates if presence.get(c)]
-        pool = available or list(candidates)
-        target = random.choice(pool)
+        # Bots ping the priority user, never themselves; the random peer
+        # pool only remains as a fallback when no priority user is set.
+        target = self.target_user
+        if target == self.user_id:
+            target = None
+        if not target:
+            candidates = set(recipients) | set(self.known_senders) | set(self.peer_ids)
+            candidates.discard(self.user_id)
+            if not candidates:
+                return
+            presence = await self.check_presence(list(candidates))
+            available = [c for c in candidates if presence.get(c)]
+            pool = available or list(candidates)
+            target = random.choice(pool)
         text = random.choice(GREETINGS + QUESTIONS)
         await self.send_message(target, text)
 
@@ -1585,26 +1611,29 @@ class Coordinator:
 
             main_id = self.args.target_user
             main_pk = self.args.target_public_key
-            if main_pk:
-                print(f"[main] wiring every bot to E2E main account "
-                      f"{main_id} (public key {main_pk[:16]}...)")
+            if main_id:
+                print(f"[main] wiring every bot to the priority account "
+                      f"{main_id}")
                 for bot in bots:
-                    bot.crypto.save_contact(main_id, {
-                        "nickname": "main",
-                        "title": "main account",
-                        "bio": "",
-                        "public_key": main_pk,
-                        "dh_public_key": self.args.target_dh_public_key,
-                        "server_id": self.args.target_server_id,
-                    })
+                    if main_pk or self.args.target_dh_public_key:
+                        bot.crypto.save_contact(main_id, {
+                            "nickname": "main",
+                            "title": "main account",
+                            "bio": "",
+                            "public_key": main_pk,
+                            "dh_public_key": self.args.target_dh_public_key,
+                            "server_id": self.args.target_server_id,
+                        })
                     bot.peer_ids.add(main_id)
                     bot.conversation_for[main_id] = main_id
+                    # Keeps waiting for the priority user's dh key (card or
+                    # --target-dh-public-key), derives the symmetric key the
+                    # moment both drops land, then chats with them forever.
                     tasks.append(asyncio.create_task(
                         bot.main_connect_loop(main_id, self.args.main_connect_interval)
                     ))
-                    # The target's X25519 key only lands on the bot now, so
-                    # push once straight away instead of waiting out the
-                    # first contact-interval tick with the dh drop skipped.
+                    # Push our card straight away; the dh drop follows as
+                    # soon as the priority user's X25519 key is known.
                     try:
                         await bot.push_to_target(main_id)
                     except Exception as exc:
