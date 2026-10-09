@@ -7,7 +7,11 @@ from uuid import uuid4
 import httpx
 from fastapi import APIRouter, Body, Depends
 from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database.db import SessionLocal, get_db
+from app.database.message_store import ack_messages as store_ack
+from app.database.message_store import pending_payloads, store_message
 from app.models.federation import FederationEnvelope
 from app.models.messages import Message, MessageEmit
 from app.utility._redis import get_redis_client
@@ -40,14 +44,6 @@ def stream_key(user_id: str) -> str:
     return f"stream:messages:{user_id}"
 
 
-def db_index_key(user_id: str) -> str:
-    return f"db:messages:index:{user_id}"
-
-
-def db_message_key(user_id: str, message_id: str) -> str:
-    return f"db:messages:{user_id}:{message_id}"
-
-
 def build_message_emit(message: Message, sender_id: str) -> MessageEmit:
     emit = MessageEmit(
         sender_id=sender_id,
@@ -67,7 +63,7 @@ def build_message_emit(message: Message, sender_id: str) -> MessageEmit:
 
 
 # ---------------------------------------------------------------------------
-# Presence
+# Presence (Redis, unchanged)
 #
 # One zset, scored with the time each connection's lease runs out. A member is
 # "online" while its score is in the future, so a crashed connection ages out
@@ -198,39 +194,49 @@ async def admit_connection(redis: Redis, key: str = WEBSOCKET_ADMISSION_KEY,
 
 
 async def online_count(redis: Redis) -> int:
-	"""How many users currently hold a live connection lease."""
-	now = time()
-	await redis.zremrangebyscore(ONLINE_ZSET, 0, now)  # prune anything expired
-	return await redis.zcard(ONLINE_ZSET)
+    """How many users currently hold a live connection lease."""
+    now = time()
+    await redis.zremrangebyscore(ONLINE_ZSET, 0, now)  # prune anything expired
+    return await redis.zcard(ONLINE_ZSET)
 
+
+# ---------------------------------------------------------------------------
+# Buffered messages (SQL) and the live stream (Redis)
+# ---------------------------------------------------------------------------
 
 async def pending_message_payloads(redis: Redis, user_id: str) -> list[str]:
-	"""Every message the server is still holding for [user_id].
+    """Every message the server is still holding for [user_id].
 
-	This is the queue behind `GET /api/messages` and the body of what
-	`POST /api/messages/ack` drains: entries leave this set only once the
-	recipient has persisted them locally and acknowledged them. A socket uses
-	it on connect to flush whatever arrived while it was down.
-	"""
-	message_ids = await redis.smembers(db_index_key(user_id))
-	if not message_ids:
-		return []
-
-	ids = [mid.decode() if isinstance(mid, bytes) else mid for mid in message_ids]
-	payloads = await redis.mget([db_message_key(user_id, mid) for mid in ids])
-	return [payload for payload in payloads if payload is not None]
+    Backs `GET /api/messages` and the socket's backlog flush on connect.
+    Entries leave only once the recipient acknowledges them. `redis` is unused
+    now and kept so websocket.py's call does not change. Opens its own short
+    session so a long-lived socket never holds a connection.
+    """
+    async with SessionLocal() as db:
+        return await pending_payloads(db, user_id)
 
 
 async def stream_tail_id(redis: Redis, user_id: str) -> str:
-	"""The newest id in the user's stream, as an XREAD cursor.
+    """The newest id in the user's stream, as an XREAD cursor.
 
-	Captured *before* the backlog is flushed so that anything written during
-	the flush is still replayed by the live reader. The overlap may re-send a
-	message the client already has; it acks by id, so a duplicate is harmless.
-	"""
-	last_id = await redis.xrevrange(stream_key(user_id), count=1)
-	return last_id[0][0] if last_id else "0-0"
+    Captured *before* the backlog is flushed so that anything written during
+    the flush is still replayed by the live reader. The overlap may re-send a
+    message the client already has; it acks by id, so a duplicate is harmless.
+    """
+    last_id = await redis.xrevrange(stream_key(user_id), count=1)
+    return last_id[0][0] if last_id else "0-0"
 
+
+async def _push_to_streams(redis: Redis, user_ids: list[str], payload: str) -> None:
+    pipe = redis.pipeline()
+    for user_id in user_ids:
+        pipe.xadd(
+            stream_key(user_id),
+            {"payload": payload},
+            maxlen=STREAM_MAXLEN,
+            approximate=True,
+        )
+    await pipe.execute()
 
 
 async def forward_message(
@@ -278,23 +284,22 @@ async def deliver_inbound(
     always writes to the live stream. It deliberately has no forward branch:
     an inbound message is delivered once and stops, which is what keeps a
     message from bouncing between servers forever.
+
+    Order matters: SQL commit first, then the stream. If Redis fails after the
+    commit, the message is still in the inbox for pull or reconnect backlog, and
+    a retry is safe because store_message skips recipients that already have it.
     """
     payload = emit.model_dump_json()
-    pipe = redis.pipeline()
-    for recipient in recipients:
-        pipe.set(
-            db_message_key(recipient.userId, emit.messageId),
+    user_ids = [recipient.userId for recipient in recipients]
+    async with SessionLocal() as db:
+        await store_message(
+            db,
+            emit.messageId,
             payload,
-            ex=DB_MESSAGE_TTL_SECONDS,
+            user_ids,
+            int(time()) + DB_MESSAGE_TTL_SECONDS,
         )
-        pipe.sadd(db_index_key(recipient.userId), emit.messageId)
-        pipe.xadd(
-            stream_key(recipient.userId),
-            {"payload": payload},
-            maxlen=STREAM_MAXLEN,
-            approximate=True,
-        )
-    await pipe.execute()
+    await _push_to_streams(redis, user_ids, payload)
     return len(recipients)
 
 
@@ -307,26 +312,22 @@ async def deliver_message(
     payload = emit.model_dump_json()
     forwarded: list[str] = []
     forward_errors: dict[str, str] = {}
-    pipe = redis.pipeline()
+    user_ids = [recipient.userId for recipient in message.recipient_ids]
 
-    for recipient in message.recipient_ids:
-        pipe.set(
-            db_message_key(recipient.userId, emit.messageId),
+    # Behaviour kept from the Redis version: the local buffer is written even
+    # when the destination is another server.
+    async with SessionLocal() as db:
+        await store_message(
+            db,
+            emit.messageId,
             payload,
-            ex=DB_MESSAGE_TTL_SECONDS,
+            user_ids,
+            int(time()) + DB_MESSAGE_TTL_SECONDS,
         )
-        pipe.sadd(db_index_key(recipient.userId), emit.messageId)
 
-        if message.serverId == settings.server_id:
-            pipe.xadd(
-                stream_key(recipient.userId),
-                {"payload": payload},
-                maxlen=STREAM_MAXLEN,
-                approximate=True,
-            )
-
-    await pipe.execute()
-    if message.serverId != settings.server_id:
+    if message.serverId == settings.server_id:
+        await _push_to_streams(redis, user_ids, payload)
+    else:
         result = await forward_message(
             message.serverId, payload, message.recipient_ids, redis
         )
@@ -342,6 +343,10 @@ async def deliver_message(
         "forward_errors": forward_errors,
     }
 
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
 
 @router.post("/message", response_model=dict)
 async def emit_message(
@@ -369,35 +374,18 @@ async def presence_check(
 @router.get("/messages")
 async def pull_messages(
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    user_id = user["sub"]
-    message_ids = await redis.smembers(db_index_key(user_id))
-    if not message_ids:
-        return []
-
-    message_ids = [mid.decode() if isinstance(mid, bytes) else mid for mid in message_ids]
-    payloads = await redis.mget([db_message_key(user_id, mid) for mid in message_ids])
-    return [
-        MessageEmit.model_validate_json(payload)
-        for payload in payloads
-        if payload is not None
-    ]
+    payloads = await pending_payloads(db, user["sub"])
+    return [MessageEmit.model_validate_json(payload) for payload in payloads]
 
 
 @router.post("/messages/ack")
 async def ack_messages(
     message_ids: list[str] = Body(..., max_length=100),
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
     if not message_ids:
         return {"deleted": 0}
-
-    user_id = user["sub"]
-    pipe = redis.pipeline()
-    for message_id in message_ids:
-        pipe.delete(db_message_key(user_id, message_id))
-    pipe.srem(db_index_key(user_id), *message_ids)
-    results = await pipe.execute()
-    return {"deleted": sum(1 for result in results[:-1] if result)}
+    return {"deleted": await store_ack(db, user["sub"], message_ids)}

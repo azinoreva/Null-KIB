@@ -22,9 +22,8 @@ class Settings:
 	media_url: str = os.getenv("MEDIA_URL", "https://media.null.com")
 	server_name: str = os.getenv("SERVER_NAME", "Null-Official")
 	server_id: str = os.getenv("SERVER_ID", "server_2")
-	upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "") 
+	upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "")
     
-
 	signing_key: str = os.getenv("AUTHORITY_PRIVATE_KEY", "")
 
 	annotator_id: str=os.getenv("ANOTATOR_ID")
@@ -67,5 +66,8 @@ class Settings:
 	# Envelope freshness window and how long a spent nonce is remembered.
 	federation_clock_skew_seconds: int = int(os.getenv("FEDERATION_CLOCK_SKEW_SECONDS", "60"))
 	federation_nonce_ttl_seconds: int = int(os.getenv("FEDERATION_NONCE_TTL_SECONDS", "300"))
+
+	database_url:str = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/null")
+		
       
 settings = Settings()

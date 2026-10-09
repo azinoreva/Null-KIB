@@ -1,26 +1,29 @@
+
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import inspect
-import json
 import os
 import secrets
-from time import time
+from time import monotonic, time
 from typing import Optional
 from uuid import uuid4
 
 import httpx
 from pydantic import ValidationError
 from redis.asyncio import Redis
+from sqlalchemy import insert, select, update
+from sqlalchemy.exc import IntegrityError
 from websockets.asyncio.client import connect as ws_connect
 
+from app.database.db import SessionLocal
+from app.database.models import Peer
 from app.log import logger
-from app.models.federation import FederationEnvelope, PeerServer, ServerList
+from app.models.federation import FederationEnvelope, PeerServer
 from app.utility.config import settings
 from app.utility.federation_crypto import federation_public_key_b64
 
-PEERS_KEY = "s2s:peers"
 REST_WINDOW_KEY = "s2s:rest:{server_id}"
 WS_CLAIM_KEY = "s2s:ws:{server_id}"
 
@@ -53,12 +56,42 @@ def _lock_for(server_id: str) -> asyncio.Lock:
 
 
 # ---------------------------------------------------------------------------
-# Directory cache
+# Directory cache (SQL `peers` table + a short in-process cache)
 #
 # Refresh is a merge, never a replace. A server missing from one response
-# keeps its entry, because a directory outage must not empty the routing
+# keeps its row, because a directory outage must not empty the routing
 # table out from under messages that are already in flight.
+#
+# get_peer runs on every inbound envelope, so reads go through a 60s cache.
+# It is per worker; a refresh clears the refreshing worker's cache and the
+# others age out within the TTL. Misses are cached too, so a flood of unknown
+# sender ids cannot turn into one query per request.
 # ---------------------------------------------------------------------------
+
+PEER_CACHE_TTL_SECONDS = 60
+PEER_CACHE_MAX_ENTRIES = 1024
+_CHUNK = 500
+
+_peer_cache: dict[str, tuple[float, Optional[PeerServer]]] = {}
+_list_cache: Optional[tuple[float, list[PeerServer]]] = None
+
+
+def _invalidate_peer_cache() -> None:
+    global _list_cache
+    _peer_cache.clear()
+    _list_cache = None
+
+
+def _row_to_peer(row: Peer) -> Optional[PeerServer]:
+    try:
+        return PeerServer(
+            serverId=row.server_id,
+            serverUrl=row.server_url,
+            publicKey=row.public_key,
+        )
+    except ValidationError as exc:
+        logger.warning("Stored peer %s is unusable: %s", row.server_id, exc)
+        return None
 
 
 def _local_peer() -> Optional[PeerServer]:
@@ -76,11 +109,49 @@ def _local_peer() -> Optional[PeerServer]:
     )
 
 
+async def _store_peers(peers: dict[str, PeerServer], now: int) -> None:
+    """Insert new peers and update known ones in a single transaction."""
+    ids = list(peers)
+    async with SessionLocal() as db:
+        for attempt in (1, 2):
+            try:
+                existing: set[str] = set()
+                for i in range(0, len(ids), _CHUNK):
+                    rows = await db.execute(
+                        select(Peer.server_id).where(Peer.server_id.in_(ids[i : i + _CHUNK]))
+                    )
+                    existing.update(server_id for (server_id,) in rows)
+
+                def values(peer: PeerServer) -> dict:
+                    return {
+                        "server_id": peer.serverId,
+                        "server_url": peer.serverUrl,
+                        "public_key": peer.publicKey,
+                        "last_seen": now,
+                    }
+
+                new = [values(p) for sid, p in peers.items() if sid not in existing]
+                known = [values(p) for sid, p in peers.items() if sid in existing]
+                if new:
+                    await db.execute(insert(Peer), new)
+                if known:
+                    await db.execute(update(Peer), known)  # bulk UPDATE by primary key
+                await db.commit()
+                return
+            except IntegrityError:
+                # Another worker inserted the same peer between our check and
+                # our insert. Retry once; the check will now see their rows.
+                await db.rollback()
+                if attempt == 2:
+                    raise
+
+
 async def refresh_directory(redis: Redis) -> int:
     """
     Pull the canonical list from the separate directory application and merge
     it in. Returns how many entries were written. A failed fetch is logged
     and swallowed: the previous cache is still good enough to route with.
+    `redis` is unused now and kept so callers do not change.
     """
     if not settings.directory_url:
         return 0
@@ -99,8 +170,7 @@ async def refresh_directory(redis: Redis) -> int:
         logger.warning("Directory response had no server list, keeping cached peers")
         return 0
 
-    pipe = redis.pipeline()
-    written = 0
+    peers: dict[str, PeerServer] = {}
     for entry in raw:
         try:
             peer = PeerServer(**entry)
@@ -108,15 +178,15 @@ async def refresh_directory(redis: Redis) -> int:
             # One bad row should not cost us the rest of the directory.
             logger.warning("Skipping malformed directory entry: %s", exc)
             continue
-        record = peer.model_dump(mode="json")
-        record["last_seen"] = int(time())
-        pipe.hset(PEERS_KEY, peer.serverId, json.dumps(record))
-        written += 1
+        peers[peer.serverId] = peer  # a duplicate id in one response: last wins
 
-    if written:
-        await pipe.execute()
-        logger.info("Directory refresh stored %d peer server(s)", written)
-    return written
+    if not peers:
+        return 0
+
+    await _store_peers(peers, int(time()))
+    _invalidate_peer_cache()
+    logger.info("Directory refresh stored %d peer server(s)", len(peers))
+    return len(peers)
 
 
 async def start_directory_refresh_loop(redis: Redis) -> None:
@@ -148,16 +218,19 @@ async def stop_directory_refresh_loop() -> None:
 
 
 async def get_peer(redis: Redis, server_id: str) -> Optional[PeerServer]:
-    raw = await redis.hget(PEERS_KEY, server_id)
-    if not raw:
-        return None
-    try:
-        record = json.loads(raw)
-        record.pop("last_seen", None)
-        return PeerServer(**record)
-    except (json.JSONDecodeError, ValidationError, TypeError) as exc:
-        logger.warning("Cached peer %s is unusable: %s", server_id, exc)
-        return None
+    now = monotonic()
+    cached = _peer_cache.get(server_id)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+
+    async with SessionLocal() as db:
+        row = await db.get(Peer, server_id)
+    peer = _row_to_peer(row) if row is not None else None
+
+    if len(_peer_cache) >= PEER_CACHE_MAX_ENTRIES:
+        _peer_cache.clear()  # bounded: unknown ids cannot grow this forever
+    _peer_cache[server_id] = (now + PEER_CACHE_TTL_SECONDS, peer)
+    return peer
 
 
 async def list_peers(redis: Redis) -> list[PeerServer]:
@@ -165,15 +238,15 @@ async def list_peers(redis: Redis) -> list[PeerServer]:
     Everything we know how to reach, including ourselves so a peer can verify
     our signature after one call instead of needing a second round trip.
     """
-    raw = await redis.hgetall(PEERS_KEY)
-    peers: list[PeerServer] = []
-    for value in raw.values():
-        try:
-            record = json.loads(value)
-            record.pop("last_seen", None)
-            peers.append(PeerServer(**record))
-        except (json.JSONDecodeError, ValidationError, TypeError):
-            continue
+    global _list_cache
+    now = monotonic()
+    if _list_cache is not None and _list_cache[0] > now:
+        peers = list(_list_cache[1])
+    else:
+        async with SessionLocal() as db:
+            rows = (await db.execute(select(Peer))).scalars().all()
+        peers = [p for p in (_row_to_peer(row) for row in rows) if p is not None]
+        _list_cache = (now + PEER_CACHE_TTL_SECONDS, list(peers))
 
     if not any(peer.serverId == settings.server_id for peer in peers):
         local = _local_peer()
@@ -183,7 +256,7 @@ async def list_peers(redis: Redis) -> list[PeerServer]:
 
 
 # ---------------------------------------------------------------------------
-# REST rate accounting
+# REST rate accounting (Redis, unchanged)
 #
 # A trailing 60s window kept as a zset, so the count is genuinely "in the last
 # minute" rather than "since the top of the clock minute".
@@ -211,7 +284,7 @@ async def reset_rest_counter(redis: Redis, server_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Single-escalation claim
+# Single-escalation claim (Redis, unchanged)
 #
 # The counter is global but the socket pool is per-process, so with several
 # uvicorn workers every worker would independently decide to escalate. The

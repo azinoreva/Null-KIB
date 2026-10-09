@@ -1,5 +1,6 @@
-import os
 import json
+import os
+import time
 from typing import AsyncGenerator
 from uuid import uuid4
 
@@ -7,72 +8,125 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
+from sqlalchemy import delete, select
+from sqlalchemy import update as sql_update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.utility.auth import require_jwe_auth, require_annotator_auth
-from app.utility._redis import get_redis_client
+from app.database.db import SessionLocal, get_db
+from app.database.models import Comment as CommentRow
+from app.database.models import Update, UpdateView
 from app.models.updates import (
-    updatesModel,
-    RequestUpdates,
-    MarkUpdateRead,
-    CommentResponse,
+    AcknowledgeUpdate,
     AllComments,
     Comment,
-    UpdatesResponse,
-    UpdateProgress,
+    CommentResponse,
+    MarkUpdateRead,
+    RequestUpdates,
     SentAnnotations,
-    AcknowledgeUpdate,
+    UpdateProgress,
+    UpdatesResponse,
+    updatesModel,
 )
+from app.utility._redis import get_redis_client
+from app.utility.auth import require_annotator_auth, require_jwe_auth
 
 router = APIRouter(prefix="", tags=["messages"])
 
 # Default to 7 days if the env var isn't set, instead of crashing on import.
 expiration = int(os.getenv("UPDATE_EXPIRATION", str(60 * 60 * 24 * 7)))
 
-# How long a comment "extends" a post's life for, and the redis key prefixes
-# used throughout this module.
-UPDATE_KEY = "update:{update_id}"
-ALL_UPDATES_KEY = "updates:all"
-CATEGORY_KEY = "updates:{category}"
-HASHTAG_KEY = "updates:hashtag:{hashtag}"
-USER_KEY = "updates:user:{user_id}"
-COMMENTS_KEY = "comments:{update_id}"
-COMMENT_KEY = "comment:{comment_id}"
-PROGRESS_KEY = "progress:{update_id}"
-VIEWED_KEY = "viewed:{update_id}:{user_id}"
+# Only the annotator queue is still in Redis.
 ANNOTATOR_STREAM_KEY = "updates:annotator"
 ANNOTATOR_GROUP = "annotators"
 
+
+def _live(now: int):
+    """Reads must hide expired rows; the sweeper only reclaims space."""
+    return Update.expires_at > now
+
+
+def _feed_doc(row: Update) -> dict:
+    # Same shape the Redis document had. user_id is deliberately not exposed.
+    return {
+        "update_id": row.update_id,
+        "nickname": row.nickname,
+        "media": row.media,
+        "text": row.text,
+        "category": row.category,
+        "hashtag": row.hashtag,
+        "annotated": row.annotated,
+        "annotations": row.annotations,
+        "safety": row.safety,
+    }
+
+
+def _comment_response(row: CommentRow) -> CommentResponse:
+    return CommentResponse(
+        update_id=row.update_id,
+        comment_id=row.comment_id,
+        user_id=row.user_id,
+        nickname=row.nickname,
+        text=row.text,
+        reply_to=row.reply_to,
+        at_user=row.at_user,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Posting
+# ---------------------------------------------------------------------------
 
 @router.post("/updates", response_model=UpdatesResponse)
 async def write_user_updates(
     updates: updatesModel,
     user: dict = Depends(require_jwe_auth),
     redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Write user updates to the server for later retrieval.
-    """
+    """Write a user update for later annotation and retrieval."""
     user_id = user.get("sub")
     update_id = str(uuid4())
-    data = updates.dict()
+    media = updates.media.model_dump() if updates.media else None
 
-    # Save the update body.
-    pipe = redis.pipeline()
-    pipe.set(UPDATE_KEY.format(update_id=update_id), json.dumps(data), ex=expiration)
-    pipe.xadd(ANNOTATOR_STREAM_KEY, {"update_id": update_id})
-    await pipe.execute()
+    db.add(
+        Update(
+            update_id=update_id,
+            user_id=user_id,
+            nickname=updates.nickname,
+            text=updates.text,
+            media=media,
+            category=updates.category.value,
+            hashtag=updates.hashtag,
+            annotated=False,
+            expires_at=int(time.time()) + expiration,
+        )
+    )
+    await db.commit()
 
-   
+    if annotations:
+        try:
+            await redis.xadd(ANNOTATOR_STREAM_KEY, {"update_id": update_id})
+        except Exception:
+            # Never leave a post that no annotator will ever see.
+            await db.execute(delete(Update).where(Update.update_id == update_id))
+            await db.commit()
+            raise
+
     return UpdatesResponse(
         update_id=update_id,
         user_id=user_id,
-        nickname=data["nickname"],
-        text=data["text"],
+        nickname=updates.nickname,
+        text=updates.text,
         expires=expiration,
-        media=data["media"] if data["media"] else None,
-        annotated=False
+        media=media,
+        annotated=False,
     )
 
+
+# ---------------------------------------------------------------------------
+# Annotator queue (Redis stream; bodies come from SQL)
+# ---------------------------------------------------------------------------
 
 async def _ensure_annotator_group(redis: Redis) -> None:
     try:
@@ -100,13 +154,12 @@ async def subscribe_updates(
         pending_cursor = "0-0"
         while not await request.is_disconnected():
             if pending_cursor != ">":
-                pending = await redis.xreadgroup(
+                entries = await redis.xreadgroup(
                     ANNOTATOR_GROUP,
                     consumer,
                     {ANNOTATOR_STREAM_KEY: pending_cursor},
                     count=20,
                 )
-                entries = pending
                 pending_cursor = ">"
             else:
                 entries = await redis.xreadgroup(
@@ -120,22 +173,46 @@ async def subscribe_updates(
                 yield ": keepalive\n\n"
                 continue
 
-            for _, stream_entries in entries:
-                for stream_id, fields in stream_entries:
-                    update_id = fields["update_id"]
-                    raw = await redis.get(UPDATE_KEY.format(update_id=update_id))
-                    if raw is None:
-                        await redis.xack(ANNOTATOR_STREAM_KEY, ANNOTATOR_GROUP, stream_id)
-                        await redis.xdel(ANNOTATOR_STREAM_KEY, stream_id)
-                        continue
+            batch = [
+                (stream_id, fields["update_id"])
+                for _, stream_entries in entries
+                for stream_id, fields in stream_entries
+            ]
+            if not batch:
+                continue
 
-                    payload = json.loads(raw)
-                    payload["update_id"] = update_id
-                    yield (
-                        f"id: {stream_id}\n"
-                        f"event: update\n"
-                        f"data: {json.dumps(payload)}\n\n"
+            # One query for the whole batch. The session is closed before we
+            # yield, so a slow SSE client never holds a database connection.
+            async with SessionLocal() as db:
+                result = await db.execute(
+                    select(Update).where(
+                        Update.update_id.in_([uid for _, uid in batch]),
+                        _live(int(time.time())),
                     )
+                )
+                rows = {row.update_id: row for row in result.scalars()}
+
+            for stream_id, update_id in batch:
+                row = rows.get(update_id)
+                if row is None:
+                    await redis.xack(ANNOTATOR_STREAM_KEY, ANNOTATOR_GROUP, stream_id)
+                    await redis.xdel(ANNOTATOR_STREAM_KEY, stream_id)
+                    continue
+
+                payload = {
+                    "update_id": row.update_id,
+                    "user_id": row.user_id,  # new: lets the annotator fill SentAnnotations
+                    "nickname": row.nickname,
+                    "media": row.media,
+                    "text": row.text,
+                    "category": row.category,
+                    "hashtag": row.hashtag,
+                }
+                yield (
+                    f"id: {stream_id}\n"
+                    f"event: update\n"
+                    f"data: {json.dumps(payload)}\n\n"
+                )
 
     return StreamingResponse(
         event_generator(),
@@ -170,230 +247,195 @@ async def acknowledge_update(
     await redis.xdel(ANNOTATOR_STREAM_KEY, stream_id)
     return {"acknowledged": True, "update_id": payload.update_id}
 
+
 @router.post("/annotation")
 async def add_annotations(
     payload: SentAnnotations,
-    annotator: dict= Depends(require_annotator_auth),
-    redis: Redis=Depends(get_redis_client)
+    annotator: dict = Depends(require_annotator_auth),
+    db: AsyncSession = Depends(get_db),
 ):
-    # Check for the update_id
-    # Pull it out_edit it and return it back
-
-    update = await redis.get(UPDATE_KEY.format(update_id=payload.update_id))
-    if update is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail="Update not found or expired")
-    doc_raw = json.loads(update)
-
-    # Edit the category and the annotations.
-    doc_raw["category"] = payload.category.value
-    edited_doc = {
-        **doc_raw,
-        "annotated": True,
-        "annotations": [a.model_dump() for a in payload.annotations],
-        "safety": payload.safety.model_dump(),
-    }
-    pipe = redis.pipeline()
-    pipe.delete(UPDATE_KEY.format(update_id=payload.update_id))
-    pipe.set(UPDATE_KEY.format(update_id=payload.update_id), json.dumps(edited_doc), ex=expiration)
-    pipe.rpush(ALL_UPDATES_KEY, payload.update_id)
-    pipe.rpush(CATEGORY_KEY.format(category=payload.category.value), payload.update_id)
-
-    # Index it under its hashtag.
-    pipe.rpush(HASHTAG_KEY.format(hashtag=doc_raw["hashtag"]), payload.update_id)
-
-    # Track it against the author so it can be looked up by user id.
-    pipe.sadd(USER_KEY.format(user_id=payload.user_id), payload.update_id)
-
-    # Seed a progress counter so /check_update_progress always has something to read.
-    pipe.hset(
-        PROGRESS_KEY.format(update_id=payload.update_id),
-        mapping={"views": 0, "likes": 0, "follows": 0, "dislikes": 0},
+    # One UPDATE does the existence check, the edit and the TTL refresh.
+    # payload.user_id is ignored: the author was fixed when the post was made.
+    now = int(time.time())
+    result = await db.execute(
+        sql_update(Update)
+        .where(Update.update_id == payload.update_id, _live(now))
+        .values(
+            category=payload.category.value,
+            annotated=True,
+            annotations=[a.model_dump() for a in payload.annotations],
+            safety=payload.safety.model_dump(),
+            expires_at=now + expiration,
+        )
     )
-    pipe.expire(PROGRESS_KEY.format(update_id=payload.update_id), expiration)
-
-    await pipe.execute()
-
+    if result.rowcount == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired"
+        )
+    await db.commit()
     return {"message": "Updated"}
 
 
+# ---------------------------------------------------------------------------
+# Feed
+# ---------------------------------------------------------------------------
 
 @router.post("/get_updates")
 async def get_updates(
     request: RequestUpdates,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    updates = []
-    before = request.before if request.before else 0
-    limit = request.limit if request.limit else 20
-    # lrange's second arg is an absolute stop index, not a page size, so
-    # convert (before, limit) into (start, stop).
-    stop = before + limit - 1
+    before = request.before or 0   # an offset, as before
+    limit = request.limit or 20
 
-    async def _fetch(update_ids):
-        results = []
-        for update_id in update_ids:
-            raw = await redis.get(UPDATE_KEY.format(update_id=update_id))
-            if raw is None:
-                # The update expired/was deleted but the index still points to it.
-                continue
-            doc = json.loads(raw)
-            doc["update_id"] = update_id
-            results.append(doc)
-        return results
-
-    if request.category:
-        ids = await redis.lrange(CATEGORY_KEY.format(category=request.category), before, stop)
-        updates.extend(await _fetch(ids))
-
-    elif request.categories:
-        # Several categories were selected in the user's feed preferences. Walk
-        # the global index so ordering and offset pagination stay consistent
-        # across the merged set, then keep only the matching docs.
-        wanted = {c.value for c in request.categories}
-        all_ids = await redis.lrange(ALL_UPDATES_KEY, 0, -1)
-        docs = await _fetch(all_ids)
-        matched = [doc for doc in docs if doc.get("category") in wanted]
-        updates.extend(matched[before : before + limit])
-
-    elif request.hashtags:
-        for hashtag in request.hashtags:
-            ids = await redis.lrange(HASHTAG_KEY.format(hashtag=hashtag), before, stop)
-            updates.extend(await _fetch(ids))
-
-    elif request.user_ids:
-        for user_id in request.user_ids:
-            # Author updates are stored in a set, not a list, so no lrange pagination here.
-            ids = await redis.smembers(USER_KEY.format(user_id=user_id))
-            ids = list(ids)[before : before + limit]
-            updates.extend(await _fetch(ids))
-
+    if annotations:
+        query = select(Update).where(
+        Update.annotated.is_(True), _live(int(time.time()))
+        )
     else:
-        # No filter at all (e.g. the user has no feed tags selected): return
-        # the whole firehose from the global index.
-        ids = await redis.lrange(ALL_UPDATES_KEY, before, stop)
-        updates.extend(await _fetch(ids))
+        query = select(Update).where(
+        Update.annotated.is_(False), _live(int(time.time()))
+        )
+    if request.category:
+        query = query.where(Update.category == request.category.value)
+    elif request.categories:
+        query = query.where(Update.category.in_([c.value for c in request.categories]))
+    elif request.hashtags:
+        query = query.where(Update.hashtag.in_(request.hashtags))
+    elif request.user_ids:
+        query = query.where(Update.user_id.in_(request.user_ids))
 
-    return updates
+    # Newest first.
+    query = query.order_by(Update.seq.desc()).offset(before).limit(limit)
+    result = await db.execute(query)
+    return [_feed_doc(row) for row in result.scalars()]
+
+
+# ---------------------------------------------------------------------------
+# Comments
+# ---------------------------------------------------------------------------
+
+async def _bump_update(db: AsyncSession, update_id: str, now: int) -> None:
+    """Extend the post's life; rowcount 0 means it is missing or expired."""
+    result = await db.execute(
+        sql_update(Update)
+        .where(Update.update_id == update_id, _live(now))
+        .values(expires_at=now + expiration)
+    )
+    if result.rowcount == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired"
+        )
 
 
 @router.post("/comment_to_post", response_model=CommentResponse)
 async def comment_to_post(
     comment: Comment,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Add a top-level comment to an update. Extends the update's (and its
-    comment list's) expiration so active threads don't die off.
-    """
-    user_id = user.get("sub")
+    """Add a top-level comment. Extends the post's expiration."""
+    now = int(time.time())
+    await _bump_update(db, comment.update_id, now)
 
-    if not await redis.exists(UPDATE_KEY.format(update_id=comment.update_id)):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
-
-    comment_id = str(uuid4())
-    response = CommentResponse(
+    row = CommentRow(
+        comment_id=str(uuid4()),
         update_id=comment.update_id,
-        comment_id=comment_id,
-        user_id=user_id,
+        reply_to=None,
+        at_user=comment.at_user,
+        user_id=user.get("sub"),
         nickname=comment.nickname,
         text=comment.text,
     )
-
-    await redis.set(COMMENT_KEY.format(comment_id=comment_id), response.json(), ex=expiration)
-    await redis.rpush(COMMENTS_KEY.format(update_id=comment.update_id), comment_id)
-    await redis.expire(COMMENTS_KEY.format(update_id=comment.update_id), expiration)
-
-    # Extend the parent update's life since it's still getting engagement.
-    await redis.expire(UPDATE_KEY.format(update_id=comment.update_id), expiration)
-    await redis.expire(PROGRESS_KEY.format(update_id=comment.update_id), expiration)
-
-    return response
+    db.add(row)
+    await db.commit()
+    return _comment_response(row)
 
 
 @router.post("/comment_to_comment", response_model=CommentResponse)
 async def comment_to_comment(
     comment: Comment,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Reply to an existing comment. Requires reply_to (the parent comment id).
-    Behaves the same as comment_to_post otherwise, including extending TTLs.
-    """
+    """Reply to an existing comment on the same update. Requires reply_to."""
     if not comment.reply_to:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="reply_to is required")
 
-    if not await redis.exists(COMMENT_KEY.format(comment_id=comment.reply_to)):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent comment not found or expired")
+    parent = await db.execute(
+        select(CommentRow.comment_id).where(
+            CommentRow.comment_id == comment.reply_to,
+            CommentRow.update_id == comment.update_id,
+        )
+    )
+    if parent.first() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Parent comment not found or expired"
+        )
 
-    if not await redis.exists(UPDATE_KEY.format(update_id=comment.update_id)):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
+    await _bump_update(db, comment.update_id, int(time.time()))
 
-    user_id = user.get("sub")
-    comment_id = str(uuid4())
-    response = CommentResponse(
+    row = CommentRow(
+        comment_id=str(uuid4()),
         update_id=comment.update_id,
-        comment_id=comment_id,
-        user_id=user_id,
+        reply_to=comment.reply_to,
+        at_user=comment.at_user,
+        user_id=user.get("sub"),
         nickname=comment.nickname,
         text=comment.text,
     )
-
-    await redis.set(COMMENT_KEY.format(comment_id=comment_id), response.json(), ex=expiration)
-    await redis.rpush(COMMENTS_KEY.format(update_id=comment.update_id), comment_id)
-    await redis.expire(COMMENTS_KEY.format(update_id=comment.update_id), expiration)
-
-    await redis.expire(UPDATE_KEY.format(update_id=comment.update_id), expiration)
-    await redis.expire(PROGRESS_KEY.format(update_id=comment.update_id), expiration)
-
-    return response
+    db.add(row)
+    await db.commit()
+    return _comment_response(row)
 
 
 @router.post("/check_comments", response_model=AllComments)
 async def check_comments(
     update_id: str,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Return all comments (and replies) attached to an update.
-    """
-    comment_ids = await redis.lrange(COMMENTS_KEY.format(update_id=update_id), 0, -1)
-    comments = []
-    for comment_id in comment_ids:
-        raw = await redis.get(COMMENT_KEY.format(comment_id=comment_id))
-        if raw is None:
-            continue
-        comments.append(CommentResponse.parse_raw(raw))
+    """All comments and replies on an update, oldest first."""
+    result = await db.execute(
+        select(CommentRow)
+        .join(Update, Update.update_id == CommentRow.update_id)
+        .where(CommentRow.update_id == update_id, _live(int(time.time())))
+        .order_by(CommentRow.seq)
+    )
+    return AllComments(
+        update_id=update_id,
+        comments=[_comment_response(row) for row in result.scalars()],
+    )
 
-    return AllComments(update_id=update_id, comments=comments)
 
+# ---------------------------------------------------------------------------
+# Progress
+# ---------------------------------------------------------------------------
 
 @router.post("/check_update_progress", response_model=UpdateProgress)
 async def check_update_progress(
     update_id: str,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    Return the view/like/follow/dislike counters for an update.
-    """
-    if not await redis.exists(PROGRESS_KEY.format(update_id=update_id)):
+    """View/like/follow/dislike counters. """
+    result = await db.execute(
+        select(Update.views, Update.likes, Update.follows, Update.dislikes).where(
+            Update.update_id == update_id,
+            _live(int(time.time())),
+        )
+    )
+    row = result.first()
+    if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
-
-    raw = await redis.hgetall(PROGRESS_KEY.format(update_id=update_id))
-    # redis-py returns str keys/values when decode_responses=True; coerce to int either way.
-    counts = {k: int(v) for k, v in raw.items()}
 
     return UpdateProgress(
         update_id=update_id,
-        views=counts.get("views", 0),
-        likes=counts.get("likes", 0),
-        follows=counts.get("follows", 0),
-        dislikes=counts.get("dislikes", 0),
+        views=row.views,
+        likes=row.likes,
+        follows=row.follows,
+        dislikes=row.dislikes,
     )
 
 
@@ -401,30 +443,46 @@ async def check_update_progress(
 async def mark_update_read(
     mark: MarkUpdateRead,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
     """
-    Record that a user viewed an update, and optionally like/follow/dislike it.
-    Views are only counted once per user per update.
+    Record a view (once per user per update) and optionally like/follow/dislike.
     """
     user_id = user.get("sub")
-    progress_key = PROGRESS_KEY.format(update_id=mark.update_id)
 
-    if not await redis.exists(UPDATE_KEY.format(update_id=mark.update_id)):
+    exists = await db.execute(
+        select(Update.seq).where(
+            Update.update_id == mark.update_id, _live(int(time.time()))
+        )
+    )
+    if exists.first() is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
 
-    viewed_key = VIEWED_KEY.format(update_id=mark.update_id, user_id=user_id)
-    # SET ... NX only writes (and returns truthy) if the key didn't already exist,
-    # so this doubles as a "have we counted this user's view yet" check.
-    is_first_view = await redis.set(viewed_key, "1", ex=expiration, nx=True)
-    if is_first_view:
-        await redis.hincrby(progress_key, "views", 1)
+    # The composite primary key is the "count once" guard. This insert has its
+    # own transaction: on Postgres a failed statement poisons the one it is in.
+    first_view = True
+    try:
+        db.add(UpdateView(update_id=mark.update_id, user_id=user_id))
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        first_view = False
 
+    # Atomic increments in a single UPDATE, never read-modify-write.
+    values = {}
+    if first_view:
+        values["views"] = Update.views + 1
     if mark.like:
-        await redis.hincrby(progress_key, "likes", 1)
+        values["likes"] = Update.likes + 1
     if mark.follow:
-        await redis.hincrby(progress_key, "follows", 1)
+        values["follows"] = Update.follows + 1
     if mark.dislike:
-        await redis.hincrby(progress_key, "dislikes", 1)
+        values["dislikes"] = Update.dislikes + 1
+
+    if values:
+        await db.execute(
+            sql_update(Update).where(Update.update_id == mark.update_id).values(**values)
+        )
+        await db.commit()
 
     return {"update_id": mark.update_id, "recorded": True}

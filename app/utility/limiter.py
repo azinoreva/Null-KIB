@@ -1,3 +1,4 @@
+
 import time
 from app.utility.lua_script import Script as LUA_SCRIPT
 from app.utility._redis import get_redis_client
@@ -49,7 +50,7 @@ class Limiter:
     def get_identifier(self, request):
         user_id = getattr(request.state, "user_id", None)
 
-        # 🔥 CRITICAL: don't trust user_id for sensitive endpoints
+       
         if user_id and request.url.path not in ("/auth", "/register"):
             return f"user:{user_id}"
 
@@ -266,60 +267,33 @@ async def allow_upload(redis, user_id: str, upload_size: int) -> bool:
     return True
 
 
-async def is_allowed(redis,phone_number: str, ip_address: str) -> tuple[bool, str]:
-        """
-        Checks if an SMS request is allowed based on Phone and IP limits.
-        Returns (True, "Success") or (False, "Error Message").
-        """
-        current_time = int(time.time())
+async def _within_window(redis, key: str, window_seconds: int, limit: int) -> bool:
+    """
+    Sliding-window counter on a sorted set: drop entries older than the window,
+    record this attempt, count what is left, all in one round trip. Rejected
+    attempts are recorded too, so hammering a limit keeps you locked out.
+    """
+    now = time.time()
+    pipe = redis.pipeline()
+    pipe.zremrangebyscore(key, 0, now - window_seconds)
+    pipe.zadd(key, {uuid.uuid4().hex: now})
+    pipe.zcard(key)
+    pipe.expire(key, window_seconds)
+    _, _, count, _ = await pipe.execute()
+    return count <= limit
 
-        # ---------------------------------------------------------------------
-        # LAYER 1: RATE LIMIT BY PHONE NUMBER (Max 3 requests per 10 minutes)
-        # ---------------------------------------------------------------------
-        phone_key = f"sms:limit:phone:{phone_number}"
-        
-        # Using a Redis pipeline to minimize network roundtrips
-        pipe = redis.pipeline()
-        pipe.rpush(phone_key, current_time)
-        pipe.expire(phone_key, 600)  # Keep key alive for 10 minutes (600s)
-        pipe.lrange(phone_key, 0, -1)
-        _, _, phone_requests = pipe.execute()
 
-        # Filter out timestamps older than 10 minutes
-        valid_phone_requests = [int(t) for t in phone_requests if current_time - int(t) <= 600]
-        
-        # If the actual list shrank, update it in Redis to clean up memory
-        if len(valid_phone_requests) != len(phone_requests):
-            redis.delete(phone_key)
-            if valid_phone_requests:
-                redis.rpush(phone_key, *valid_phone_requests)
+async def is_allowed(redis, phone_number: str, ip_address: str) -> bool:
+    """
+    OTP/SMS gate. True if the request may proceed.
 
-        if len(valid_phone_requests) > 3:
-            return False, "Too many requests to this phone number. Try again in 10 minutes."
-
-        # ---------------------------------------------------------------------
-        # LAYER 2: RATE LIMIT BY IP ADDRESS (Max 5 requests per 1 hour)
-        # ---------------------------------------------------------------------
-        ip_key = f"sms:limit:ip:{ip_address}"
-        
-        pipe = redis.pipeline()
-        pipe.rpush(ip_key, current_time)
-        pipe.expire(ip_key, 3600)  # Keep key alive for 1 hour (3600s)
-        pipe.lrange(ip_key, 0, -1)
-        _, _, ip_requests = pipe.execute()
-
-        # Filter out timestamps older than 1 hour
-        valid_ip_requests = [int(t) for t in ip_requests if current_time - int(t) <= 3600]
-
-        if len(valid_ip_requests) != len(ip_requests):
-            redis.delete(ip_key)
-            if valid_ip_requests:
-                redis.rpush(ip_key, *valid_ip_requests)
-
-        if len(valid_ip_requests) > 5:
-            return False, "Too many requests from this device/network. Try again in an hour."
-
-        return True, "Allowed"
+    Max 3 requests per phone number per 10 minutes, and max 5 per IP per hour.
+    Callers do `if not await is_allowed(...)`, so this must return a plain
+    bool: the old (bool, message) tuple was always truthy and never blocked.
+    """
+    if not await _within_window(redis, f"sms:limit:phone:{phone_number}", 600, 3):
+        return False
+    return await _within_window(redis, f"sms:limit:ip:{ip_address}", 3600, 5)
 
 
 async def allow_server_entry(redis, user_id: str, ip_address: str) -> bool:
@@ -332,6 +306,3 @@ async def allow_server_entry(redis, user_id: str, ip_address: str) -> bool:
     pipe.expire(key, 60)
     request_count, _ = await pipe.execute()
     return request_count <= 10
-
-
-

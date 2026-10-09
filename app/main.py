@@ -338,14 +338,22 @@ def create_app() -> FastAPI:
         await init_redis(settings.redis_url)
         app.state.redis = get_redis_client()
         logger.info("Startup: Redis initialized and stored on app.state.redis")
+        # startup, after init_redis
+        await check_db()
+        await start_sweeper()
         # Federation: pull the directory once so routing works for the very
         # first message, then keep it warm on the daily loop.
         await start_directory_refresh_loop(app.state.redis)
         await start_socket_sweeper(app.state.redis)
+        
+
 
     @app.on_event("shutdown")
     async def shutdown_event():
         await stop_all()
+        # shutdown, before close_redis
+        await stop_sweeper()
+        await close_db()
         await close_redis()
         logger.info("Shutdown: Redis connection closed")
 

@@ -220,6 +220,8 @@ class CommentResponse(BaseModel):
     user_id: str
     nickname: Optional[str] = Field(None, description="The name of the poster")
     text: str = Field(..., description="Not encrypted text")
+    reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
+    at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
 
 
 # Now what happens is that if people keep commenting on a post the time of
