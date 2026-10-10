@@ -1,714 +1,1029 @@
 # Null KIB Backend
 
-Null KIB is an asynchronous Python backend for a federated messaging and social-update service. It exposes a FastAPI application, stores live state in Redis, supports browser/mobile clients over HTTP and WebSockets, and exchanges signed messages with other KIB servers over HTTP or server-to-server WebSockets.
+An asynchronous Python backend for a **federated messaging and public-updates service**.
+It exposes a FastAPI application to browser and mobile clients over HTTP, WebSockets and
+Server-Sent Events, stores durable data in **SQL** (SQLite locally, PostgreSQL in production),
+keeps short-lived coordination state in **Redis**, and exchanges Ed25519-signed messages with
+other KIB servers.
 
-This document describes the implementation that is currently in this repository. It is intentionally operational: it explains how the process starts, where data goes, how authentication works, how a message travels through the system, and which routes are available.
+| | |
+|---|---|
+| **Framework** | FastAPI, Uvicorn, Pydantic 2 |
+| **Durable storage** | SQLAlchemy 2 (async) + Alembic. SQLite for development, PostgreSQL for production. Switching is one environment variable. |
+| **Ephemeral state** | Redis (challenges, sessions, presence, rate limits, live delivery stream, annotator queue) |
+| **Client auth** | Ed25519 *passport* + one-time challenge, then HS256 JWT access/refresh tokens |
+| **Server-to-server** | Ed25519-signed envelopes over HTTP, escalating to a persistent WebSocket under load |
+| **Realtime** | Per-user WebSocket (messages), SSE (annotator feed) |
+
+> **Read this first:** Redis is still required. It is not a cache here, it holds sign-in
+> challenges, refresh sessions, presence and the live delivery stream. See [Storage](#4-storage)
+> for exactly what lives where and what happens if Redis is lost.
+
+---
 
 ## Contents
 
-- [What the service does](#what-the-service-does)
-- [Architecture](#architecture)
-- [Repository layout](#repository-layout)
-- [Requirements](#requirements)
-- [Local setup](#local-setup)
-- [Configuration](#configuration)
-- [Starting the service](#starting-the-service)
-- [Authentication](#authentication)
-- [Messaging](#messaging)
-- [Federation](#federation)
-- [Updates and annotation](#updates-and-annotation)
-- [Media and server directory](#media-and-server-directory)
-- [HTTP API reference](#http-api-reference)
-- [WebSocket reference](#websocket-reference)
-- [Redis data model](#redis-data-model)
-- [Security model](#security-model)
-- [Rate limiting and request limits](#rate-limiting-and-request-limits)
-- [Background tasks and shutdown](#background-tasks-and-shutdown)
-- [Scripts and bot harness](#scripts-and-bot-harness)
-- [Development workflow](#development-workflow)
-- [Troubleshooting](#troubleshooting)
-- [Known implementation boundaries](#known-implementation-boundaries)
+1. [Concepts](#1-concepts)
+2. [Architecture](#2-architecture)
+3. [Repository layout](#3-repository-layout)
+4. [Storage](#4-storage)
+5. [Setup](#5-setup)
+6. [Configuration](#6-configuration)
+7. [Authentication and tokens](#7-authentication-and-tokens)
+8. [Messaging](#8-messaging)
+9. [Federation](#9-federation)
+10. [Updates, comments and annotation](#10-updates-comments-and-annotation)
+11. [Media signed URLs](#11-media-signed-urls)
+12. [Admin](#12-admin)
+13. [HTTP and WebSocket API reference](#13-http-and-websocket-api-reference)
+14. [Request pipeline, limits and rate limiting](#14-request-pipeline-limits-and-rate-limiting)
+15. [Lifecycle and background tasks](#15-lifecycle-and-background-tasks)
+16. [Logging](#16-logging)
+17. [Deployment](#17-deployment)
+18. [Development and testing](#18-development-and-testing)
+19. [Security notes and known gaps](#19-security-notes-and-known-gaps)
+20. [Troubleshooting](#20-troubleshooting)
 
-## What the service does
+---
 
-The backend currently provides these broad capabilities:
+## 1. Concepts
 
-1. User session authentication using a signed access token and rotating refresh tokens.
-2. Message submission to one or more users, with optional delivery to another KIB server.
-3. Redis-backed message buffering for recipients that are offline or have not acknowledged a message.
-4. A bidirectional user WebSocket for live message delivery and outbound message submission.
-5. Presence leases for users and limits on concurrent WebSocket connections.
-6. Signed server-to-server federation with Ed25519 envelopes, timestamp validation, and nonce replay protection.
-7. Public updates submitted by users and delivered to annotators through Server-Sent Events.
-8. Annotation, comments, reactions/progress tracking, server registration, media configuration, and administrative routes.
-9. Development and load-test automation through `scripts/auto_bot.py`.
+| Term | Meaning |
+|---|---|
+| **Passport** | A signed token issued by the central *Null Service*: `base64url(payload).hex(signature)`. Payload has `typ="passport"`, `v=1`, `sub` (user id), `pub` (user's Ed25519 public key, base64url), `exp`. Proves who a user is without this server holding a password. |
+| **Challenge** | 32 random bytes this server sends after verifying a passport. The client signs them with its private key to prove it owns the `pub` in the passport. Single use, 60 s lifetime. |
+| **Session** | An access token plus a refresh token minted after a successful challenge. |
+| **Message** | An end-to-end opaque string (≤ 10,000 chars) addressed to up to 1,000 recipients. The server never interprets the body. |
+| **Inbox** | The server-side buffer of messages a recipient has not yet acknowledged. |
+| **Update** | A *public*, unencrypted post. Not a message. Annotated before it appears in feeds. |
+| **Annotator** | A special automated account that categorises and safety-labels updates. Has its own token type. |
+| **Peer** | Another KIB server this server can deliver to, identified by `serverId`, `serverUrl` and an Ed25519 `publicKey`. |
+| **Directory** | A separate application that publishes the canonical peer list. This server caches it. |
+| **Envelope** | The signed wrapper around a message travelling between servers. |
 
-The application does not use a traditional relational database in the visible request paths. Redis is the primary runtime store. Files under `data/` are mainly local bot output, cryptographic state, and development artifacts.
+---
 
-## Architecture
-
-At startup, `app.main:create_app()` creates the FastAPI application and installs middleware in this order:
-
-- CORS middleware, currently allowing all origins, headers, and methods.
-- Redis-backed rate-limit middleware.
-- JSON content-type enforcement for requests with bodies.
-- A request-body timeout and 20,000-byte body-size limit.
-
-The root router is mounted at `/api` in `app/routers.py`. Route modules use empty prefixes except for authentication, federation, and a few specialized groups. Therefore a route declared as `@router.get("/messages")` is available as `GET /api/messages`.
-
-At application startup the service:
-
-1. Connects to Redis using `REDIS_URL`.
-2. Stores the shared Redis client on `app.state.redis`.
-3. Performs an initial federation-directory refresh.
-4. Starts the periodic federation-directory refresh task.
-5. Starts the server-to-server socket sweeper.
-
-At shutdown it cancels background tasks and closes the Redis client and connection pool.
-
-### Main runtime flows
-
-#### User message flow
+## 2. Architecture
 
 ```text
-client
-	-> POST /api/message or WebSocket /api/messages/ws
-	-> validate Message with Pydantic
-	-> create MessageEmit with sender/server metadata
-	-> store recipient copy in Redis
-	-> append local delivery to a Redis stream
-	-> optionally forward a signed envelope to the destination server
-	-> recipient pulls GET /api/messages, or receives it over WebSocket
-	-> recipient POSTs /api/messages/ack with one or more message IDs
+                       ┌──────────────────────────────────────────┐
+  clients ─ HTTP ────▶ │  FastAPI app (one or more Uvicorn workers) │ ◀── HTTP / WS ──▶ peer servers
+  clients ─ WebSocket ▶ │                                          │
+  annotator ─ SSE ───▶ │  middleware → routers → stores            │ ──▶ directory (HTTP GET)
+                       └───────────────┬───────────────┬──────────┘
+                                       │               │
+                           ┌───────────▼──────┐  ┌─────▼──────────────────────┐
+                           │ SQL (SQLAlchemy) │  │ Redis                       │
+                           │ durable, queried │  │ ephemeral, high-churn,      │
+                           │ SQLite / Postgres│  │ cross-worker coordination   │
+                           └──────────────────┘  └─────────────────────────────┘
 ```
 
-#### Federated message flow
+**The rule for where data lives:** if a user would be upset to lose it, or if it needs to be
+queried by more than its key, it is in **SQL**. If it expires in seconds or minutes, changes
+constantly, or exists to coordinate workers, it is in **Redis**.
+
+### Request flow (outermost first)
 
 ```text
-origin server
-	-> resolve destination in cached peer directory
-	-> sign FederationEnvelope with Ed25519
-	-> POST /api/federation/messages or use /api/federation/ws
-	-> destination verifies peer, timestamp, nonce, and signature
-	-> destination stores the message for each local recipient
+BodySizeLimiter → EnforceJSON → RateLimit → RequestLogging → CORS → router → dependencies → handler
 ```
 
-#### Annotator update flow
+Starlette runs the *last-added* middleware first, so the order above is the reverse of the
+`add_middleware` calls in `app/main.py`. WebSocket scopes skip the HTTP-only middleware and
+enforce their own admission control inside the route.
 
-```text
-user POST /api/updates
-	-> update body stored with a TTL
-	-> update ID appended to annotator Redis stream
-	-> annotator GET /api/updates/subscribe
-	-> annotator POST /api/updates/ack after consuming the event
-	-> annotator POST /api/annotation
-	-> indexed update becomes available to feed/comment/progress routes
+### Message delivery at a glance
+
+```mermaid
+sequenceDiagram
+    participant A as Sender
+    participant S as This server
+    participant D as SQL
+    participant R as Redis
+    participant B as Recipient socket
+    A->>S: POST /api/message
+    S->>D: store body and inbox rows, commit
+    S->>R: XADD to each recipient stream
+    R-->>S: socket pump reads stream
+    S-->>B: push message over WebSocket
+    B->>S: POST /api/messages/ack
+    S->>D: delete inbox rows and orphaned bodies
 ```
 
-## Repository layout
+SQL is written **first**. If Redis fails afterwards the message is still safe in the inbox and
+reaches the recipient by pull or on reconnect.
+
+---
+
+## 3. Repository layout
 
 ```text
 app/
-	main.py                    FastAPI factory, middleware, startup/shutdown
-	routers.py                 Root /api router composition
-	rules.py                   Rate-limit rules
-	log.py                     Application logger
-	models/                    Pydantic request, response, and wire models
-	routes/
-		authorisations.py        Passport challenge and session issuance
-		admin.py                 Admin login and presence count
-		annotator.py             Annotator login and refresh
-		federation.py            Signed server-to-server HTTP/WebSocket ingress
-		media.py                 Media handoff routes
-		message.py               User messaging, buffering, and presence
-		servers.py               Server directory and server registration
-		updates.py               Posts, annotation, comments, and progress
-		websocket.py             User-facing message WebSocket
-	utility/
-		_redis.py                Redis client lifecycle and helpers
-		auth.py                  Token creation and verification
-		config.py                Environment-backed settings
-		federation_crypto.py     Ed25519 signing, verification, replay defense
-		limiter.py               Redis Lua rate limiting
-		peers.py                 Federation directory cache and peer sockets
-		...                      Notifications, Firebase, Google, media helpers
-
-scripts/
-	auto_bot.py                Async demo/load-test bot
-	create_federation_keys.py  Generate federation Ed25519 keys
-	create_root_user.py       Generate root-user bootstrap material
-	create_server_keys.py      Generate server authentication keys
-	kib_crypto.py              Client-side DH and ratchet utilities for the bot
-	README.md                  Script-specific documentation
-
-data/                        Local bot state and development output
-test/check.py                Manual WebSocket connectivity check
+  main.py                 App factory, middleware, exception handlers, startup/shutdown
+  routers.py              Mounts every router under /api
+  rules.py                Per-path rate-limit rules
+  log.py                  Logger with secret redaction
+  db/
+    engine.py             Async engine, session factory, SQLite pragmas, check_db()
+    models.py             SQLAlchemy tables (see Storage)
+    message_store.py      All SQL for the message inbox
+    sweeper.py            Deletes expired rows every 60 s
+  models/                 Pydantic request/response/wire models
+    messages.py  updates.py  federation.py  safe_base_model.py ...
+  routes/
+    authorisations.py     Passport entry + challenge answer
+    message.py            Send, pull, ack, presence, delivery, Redis presence scripts
+    websocket.py          User WebSocket
+    federation.py         Signed server-to-server ingress (HTTP + WS)
+    updates.py            Posts, feed, comments, progress, annotator SSE
+    annotator.py          Annotator login/refresh
+    admin.py              Admin login + presence count
+    media.py              Signed upload/download URLs
+  utility/
+    auth.py               Token creation/verification, sessions, passport check
+    config.py             Environment-backed Settings (read once at import)
+    federation_crypto.py  Envelope signing, verification, replay defence
+    peers.py              Peer directory, peer cache, outbound sockets, escalation
+    limiter.py            Rate limiter, OTP limiter, upload quota helpers
+    lua_script.py         Staged rate-limit Lua script
+    media_token.py        Media token encode/verify (dependency-free, shareable)
+    _redis.py             Redis client lifecycle
+alembic/                  Migration environment (env.py) and versions/
+tests/                    Automated tests
+scripts/                  Key generation and the bot/load harness
 ```
 
-## Requirements
+---
 
-- Windows, Linux, or macOS.
-- Python 3.10 or newer is recommended because the code uses modern type syntax.
-- Redis available at the configured `REDIS_URL`.
-- A virtual environment for Python dependencies.
-- Ed25519 server keys for authenticated user sessions.
-- Ed25519 federation keys when this instance participates in federation.
+## 4. Storage
 
-The pinned packages are listed in [requirements.txt](requirements.txt). The most important runtime dependencies are FastAPI, Uvicorn, Pydantic 2, Redis asyncio, PyJWT, `jwcrypto`, `cryptography`, `httpx`, and `websockets`.
+### 4.1 SQL (durable)
 
-## Local setup
+Six tables, created **only by Alembic**.
 
-### 1. Create and activate a virtual environment
+| Table | Holds | Key columns / indexes |
+|---|---|---|
+| `message_bodies` | One row per message: the payload, stored **once** even for 1,000 recipients | PK `body_id` (server-generated UUID), index `expires_at` |
+| `inbox` | One row per (recipient, message): what each user has not acknowledged | PK `seq`, unique `(recipient_id, message_id)`, index `(recipient_id, seq)`, FK → `message_bodies` **ON DELETE CASCADE** |
+| `peers` | Cached federation directory | PK `server_id`, `server_url`, `public_key`, `last_seen` |
+| `updates` | Public posts, their annotation, **and** their four counters (views, likes, follows, dislikes) | PK `seq`, unique `update_id`, indexes on `(annotated, seq)`, `(annotated, category, seq)`, `(annotated, hashtag, seq)`, `(user_id, seq)`, `expires_at` |
+| `comments` | Comments and replies | PK `seq`, unique `comment_id`, FK `update_id` → `updates` **CASCADE** |
+| `update_views` | "This user has viewed this update" markers | Composite PK `(update_id, user_id)`, FK **CASCADE** |
 
-PowerShell:
+**Why `body_id` is server-generated:** the client-supplied `messageId` is only unique per
+sender. Using it as a shared key would let one sender overwrite another's message body.
 
-```powershell
-python -m venv venv
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
-.\venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
+**Expiry.** Only `updates` and `message_bodies` have `expires_at`. Children are removed by
+`ON DELETE CASCADE`, so the sweeper runs just two `DELETE` statements per minute. Reads always
+filter `expires_at > now`, so an expired-but-unswept row is never served.
 
-Bash:
+| Data | Lifetime |
+|---|---|
+| Message bodies and inbox rows | 7 days from delivery, or until acknowledged by every recipient |
+| Updates (and their comments, views) | `UPDATE_EXPIRATION` (default 7 days) from the last annotation **or comment**; active threads keep their post alive |
+
+### 4.2 Redis (ephemeral)
+
+| Purpose | Key pattern | Lifetime |
+|---|---|---|
+| Sign-in challenge | `null:auth:challenge:{id}` | 60 s, consumed with `GETDEL` |
+| Refresh sessions | `refresh:{id}` | Refresh lifetime |
+| Revoked sessions | `blocked_jti:{jti}` | 30 days |
+| Invitation rows | `invitation:{user_id}` | 30 min |
+| Rate limiter | `rl:{path}:{identifier}:s|c|r` | Window length |
+| Server-entry limiter | `auth:server-entry:{hash}` | 60 s |
+| OTP/SMS limiter | `sms:limit:phone:*`, `sms:limit:ip:*` | 10 min / 1 h |
+| Live delivery stream | `stream:messages:{user_id}` | Capped at ≈ 1,000 entries |
+| Presence | `online:users` (zset of lease expiries) | Pruned by score |
+| WebSocket caps | `websocket:active`, `websocket:user:{id}`, `websocket:admission`, `federation:ws:admission` | Lease / window |
+| Federation REST window | `s2s:rest:{server_id}` | 2 × window |
+| Federation socket claim | `s2s:ws:{server_id}` | 2 × idle timeout |
+| Replay nonces | `s2s:nonce:{sender_id}` | `FEDERATION_NONCE_TTL_SECONDS` |
+| Annotator queue | `updates:annotator` + consumer group `annotators` | Until acknowledged |
+
+### 4.3 What happens if Redis is lost
+
+| Lost | Consequence |
+|---|---|
+| Challenges, sessions, presence, rate-limit counters, nonces | Self-healing. Users sign in again; counters restart. |
+| Live stream | Connected clients miss live pushes until they reconnect; the backlog flush then replays everything still in the SQL inbox. **No message is lost.** |
+| Annotator queue | Posts already written but not yet annotated are **not re-queued** and stay unannotated (invisible in feeds) until they expire. |
+
+Messages and posts are never only in Redis. Configure Redis persistence anyway ([Deployment](#17-deployment)).
+
+### 4.4 Database portability rules
+
+These keep "swap the URL" true. Follow them in every new table or query.
+
+1. **No dialect imports.** Never import `sqlalchemy.dialects.*`: no `JSONB`, `ARRAY`, `ON CONFLICT`, `LISTEN/NOTIFY`, `SKIP LOCKED`.
+2. **No raw SQL.** SQLAlchemy expression API only.
+3. **Timestamps are integer epoch seconds.** No timezone handling anywhere.
+4. **IDs are `String(36)`**, not native UUID columns.
+5. **Schema changes go through Alembic only.** Never `create_all` in production. `render_as_batch=True` is set so SQLite can run `ALTER`.
+6. **A failed statement poisons a Postgres transaction.** Anything that expects an `IntegrityError` (a duplicate guard) must run in its own transaction, as `mark_update_read` and `store_message` do.
+7. **Test on Postgres before shipping.** SQLite is lenient about types and string lengths and will pass things Postgres rejects.
+
+---
+
+## 5. Setup
+
+### Requirements
+
+- Python 3.10+
+- Redis reachable at `REDIS_URL`
+- SQLite 3.35+ (for `DELETE … RETURNING`; any current Python build) or PostgreSQL
+
+### Install
 
 ```bash
 python3 -m venv venv
-source venv/bin/activate
-python -m pip install --upgrade pip
+source venv/bin/activate            # Windows: .\venv\Scripts\Activate.ps1
+pip install --upgrade pip
 pip install -r requirements.txt
+pip install "sqlalchemy[asyncio]" aiosqlite asyncpg alembic
 ```
 
-### 2. Start Redis
-
-The default connection is `redis://localhost:6379`. Run Redis locally, or set `REDIS_URL` to a reachable Redis instance before starting the application.
-
-Verify connectivity with a Redis client appropriate to your installation. The application itself calls `PING` during startup and fails fast if Redis cannot be reached.
-
-### 3. Generate local server keys
-
-From the repository root:
+### Keys and secrets
 
 ```bash
-python scripts/create_server_keys.py
+# Session-token signing secret
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+
+# Media signing seed (64 hex characters = raw 32-byte Ed25519 seed)
+python -c "import secrets; print(secrets.token_hex(32))"
+
+# Federation keypair (writes federation_private_key.pem / federation_public_key.pem)
 python scripts/create_federation_keys.py
+base64 -w0 federation_private_key.pem   # value for FEDERATION_PRIVATE_KEY
 ```
 
-The authentication helper looks for `server_private_key.pem` and `server_public_key.pem` beside the repository when the corresponding environment variables are absent. Federation crypto similarly falls back to `federation_private_key.pem` and `federation_public_key.pem`.
-
-Keep private key files out of source control and out of logs. Production deployments should prefer base64-encoded environment variables or a secret manager.
-
-User passports are verified with the Null Service public key, configured through
-`NULL_SERVICE_PUBLIC_KEY` or the local `null_service_public_key.pem` file. The
-server private key is not used for passport verification.
-
-### 4. Create local environment settings
-
-Create a `.env` file in the repository root. A minimal development configuration is:
+### Minimal `.env`
 
 ```dotenv
+# --- required ---
+JWE_SECRET=<long random string>
+NULL_SERVICE_PUBLIC_KEY=<base64 of the Null Service Ed25519 public PEM>
+SERVER_ID=<unique id for this server>
 REDIS_URL=redis://localhost:6379
-JWE_SECRET=replace-with-a-long-random-secret
-PASSWORD_SALT=replace-with-a-long-random-salt
-SERVER_ID=server_2
-SERVER_TYPE=public
-JWE_EXP_MINUTES=60
+DATABASE_URL=sqlite+aiosqlite:///./null.db
+
+# --- admin / annotator accounts ---
+ADMIN_USERNAME=<choose>
+ADMIN_PASSWORD=<long random>
+ANOTATOR_ID=annotator_1          # (sic) the variable name is spelled this way
+ANOTATOR_PASSWORD=<long random>
+
+# --- optional features ---
+UPLOAD_PRIVATE_KEY=<64 hex chars>
+MEDIA_URL=https://media.example.com
+SERVER_NAME=Null-Official
+FEDERATION_PRIVATE_KEY=<base64 PEM>
+FEDERATION_PUBLIC_KEY=<base64 PEM>
+DIRECTORY_URL=https://directory.example.com/servers
+SERVER_PUBLIC_URL=https://this-server.example.com
 ```
 
-Add the server and federation key variables when keys are not stored beside the repository. Do not copy real credentials, private keys, OTPs, or production secrets into this README.
+`.env` must never be committed. Add it to `.gitignore`. If any value has ever been shared or
+committed, treat it as compromised and rotate it.
 
-## Configuration
-
-`app/utility/config.py` loads `.env` and constructs an immutable `Settings` object at import time. Values are therefore read when the process starts; restart the process after changing configuration.
-
-### Authentication and identity
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `JWE_SECRET` | empty | HMAC secret used by the current JWT/JWS-style session tokens |
-| `JWE_ISSUER` | `Null-Backend` | Issuer setting retained for session configuration |
-| `JWE_EXP_MINUTES` | `60` | Access-token lifetime |
-| `PASSWORD_SALT` | empty | Fixed salt used by server-side hashing helpers |
-| `INVITATION_JWS_KEY` | empty | Invitation validation material |
-| `ROOT_PASSWORD` | empty | Root bootstrap script input |
-| `SERVER_PRIVATE_KEY` | empty | Base64-encoded server Ed25519 private PEM |
-| `SERVER_PUBLIC_KEY` | empty | Base64-encoded server Ed25519 public PEM |
-| `NULL_SERVICE_PUBLIC_KEY` | empty | Base64-encoded Null Service Ed25519 public PEM used to verify user passports |
-| `SERVER_ID` | `server_2` | Local server identity |
-| `SERVER_NAME` | `Null-Official` | Local display name |
-| `SERVER_TYPE` | `public` | `public` or `private` entry behavior |
-
-### Federation
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `FEDERATION_PRIVATE_KEY` | empty | Base64-encoded federation Ed25519 private PEM |
-| `FEDERATION_PUBLIC_KEY` | empty | Base64-encoded federation Ed25519 public PEM |
-| `DIRECTORY_URL` | empty | Canonical directory endpoint to refresh |
-| `SERVER_PUBLIC_URL` | empty | Public base URL advertised for this server |
-| `DIRECTORY_REFRESH_SECONDS` | `86400` | Directory refresh interval, clamped to at least 60 seconds |
-| `DIRECTORY_TIMEOUT_SECONDS` | `10` | Directory HTTP timeout |
-| `S2S_REST_THRESHOLD` | `5` | Sends in the window before REST-to-WebSocket escalation |
-| `S2S_REST_WINDOW_SECONDS` | `60` | Federation REST accounting window |
-| `S2S_WS_IDLE_SECONDS` | `300` | Idle time before a peer socket is closed |
-| `S2S_WS_IDLE_SWEEP_SECONDS` | `15` | Peer socket sweeper interval |
-| `S2S_WS_ENABLED` | `1` | Enable server-to-server WebSocket escalation |
-| `S2S_WS_CONNECT_TIMEOUT` | `5` | Peer WebSocket connection timeout |
-| `FEDERATION_CLOCK_SKEW_SECONDS` | `60` | Accepted envelope timestamp skew |
-| `FEDERATION_NONCE_TTL_SECONDS` | `300` | Replay nonce retention period |
-
-### Media and miscellaneous settings
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `MEDIA_URL` | `https://media.null.com` | Media service base URL |
-| `MAX_MEDIA_SIZE` | `1073741824` | Maximum configured media size in bytes |
-| `UPLOAD_PRIVATE_KEY` | empty | Upload signing material |
-| `HOURS_MEDIA_TYPES` | empty | Comma-separated media types with time limits |
-| `ANOTATOR_ID` | empty | Annotator account identifier |
-| `ANOTATOR_PASSWORD` | empty | Annotator bootstrap credential |
-| `PRESENCE_TTL_SECONDS` | `20` | User presence lease duration |
-| `PROTOCOL_VERSION` | `1` | Message wire protocol version |
-| `UPDATE_EXPIRATION` | 7 days | Update body TTL |
-
-## Starting the service
-
-Development mode with auto-reload:
+### Create the schema, then run
 
 ```bash
-uvicorn app.main:app --reload
+alembic init -t async alembic        # first time only; then keep our alembic/env.py
+alembic revision --autogenerate -m "baseline"
+alembic upgrade head
+
+uvicorn app.main:app --reload        # development
 ```
 
-Explicit host and port:
-
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-
-Useful built-in endpoints:
-
-```text
-GET /                 health response
-GET /docs             Swagger UI
-GET /redoc            ReDoc
-```
-
-The health response is intentionally small:
+Open `http://127.0.0.1:8000/docs` for the generated OpenAPI UI. The health route is `GET /`:
 
 ```json
 {"message":"Null-Backend running","status":"healthy"}
 ```
 
-The health route confirms that the ASGI application is serving. It does not independently prove that every background task or downstream provider is healthy.
+It confirms the process is serving, **not** that Redis or the database are reachable.
 
-## Authentication
+---
 
-### User access tokens
+## 6. Configuration
 
-Most user routes require:
+`app/utility/config.py` builds an immutable `Settings` object **at import time**. Restart the
+process after changing the environment.
 
-```http
-Authorization: Bearer <access_token>
+### 6.1 Identity, auth and database
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `sqlite+aiosqlite:///./null.db` | SQLAlchemy URL. Production: `postgresql+asyncpg://user:pass@host:5432/null`. **This is the only line that changes between environments.** |
+| `REDIS_URL` | `redis://localhost:6379` | Redis connection |
+| `JWE_SECRET` | *(empty)* | HS256 secret for access, refresh, annotator and admin tokens. Empty ⇒ token routes return 500. |
+| `JWE_ISSUER` | `Null-Backend` | Retained setting |
+| `JWE_EXP_MINUTES` | `60` | Default lifetime for tokens created without an explicit one (admin tokens) |
+| `NULL_SERVICE_PUBLIC_KEY` | *(empty)* | Base64 of the Null Service Ed25519 public **PEM**; verifies passports. Falls back to `null_service_public_key.pem` beside the repo. |
+| `SERVER_ID` | `server_2` | This server's identity in federation. **Set a unique value.** |
+| `SERVER_NAME` | `Null-Official` | Display name; also the media URL path segment |
+| `SERVER_TYPE` | `public` | `public` or `private` (see [gaps](#19-security-notes-and-known-gaps)) |
+| `PASSWORD_SALT` | *(empty)* | Fixed salt for server-side hashing helpers |
+| `INVITATION_JWS_KEY` | *(empty)* | Signs short-lived invitation tokens |
+| `ROOT_PASSWORD` | *(empty)* | Input for the root-user bootstrap script |
+| `SERVER_PRIVATE_KEY`, `SERVER_PUBLIC_KEY` | *(empty)* | Base64 Ed25519 PEM for `sign_user_id`; not used by any currently mounted route |
+| `AUTHORITY_PRIVATE_KEY` | *(empty)* | Loaded as `settings.signing_key`; not used by current routes |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | *(unset)* | Admin credentials. **Unset ⇒ nobody can log in as admin.** |
+| `ANOTATOR_ID`, `ANOTATOR_PASSWORD` | *(unset)* | Annotator credentials (note the spelling) |
+
+### 6.2 Federation
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FEDERATION_PRIVATE_KEY` / `FEDERATION_PUBLIC_KEY` | *(empty)* | Base64 Ed25519 PEM. Falls back to `federation_*_key.pem` beside the repo. A different key domain from sessions: leaking it cannot mint users. |
+| `DIRECTORY_URL` | *(empty)* | Directory endpoint to merge peers from. Empty ⇒ no refresh. |
+| `SERVER_PUBLIC_URL` | *(empty)* | Published as this server's own entry. Empty ⇒ this server is left out of its own directory response. |
+| `DIRECTORY_REFRESH_SECONDS` | `86400` | Refresh interval, clamped to ≥ 60 |
+| `DIRECTORY_TIMEOUT_SECONDS` | `10` | Directory HTTP timeout |
+| `S2S_REST_THRESHOLD` | `5` | Sends per window before escalating REST → WebSocket |
+| `S2S_REST_WINDOW_SECONDS` | `60` | Trailing window for that count |
+| `S2S_WS_ENABLED` | `1` | `0`/`false` disables escalation |
+| `S2S_WS_IDLE_SECONDS` | `300` | Idle time before a peer socket is closed |
+| `S2S_WS_IDLE_SWEEP_SECONDS` | `15` | Sweeper interval |
+| `S2S_WS_CONNECT_TIMEOUT` | `5` | Peer socket connect timeout |
+| `FEDERATION_CLOCK_SKEW_SECONDS` | `60` | Accepted envelope timestamp skew (± this) |
+| `FEDERATION_NONCE_TTL_SECONDS` | `300` | Replay-nonce retention. Keep it ≥ the skew. |
+
+### 6.3 Messaging, updates and media
+
+These are read directly with `os.environ`, outside `Settings`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PROTOCOL_VERSION` | `1` | Stamped on every emitted message |
+| `PRESENCE_TTL_SECONDS` | `20` | User presence lease |
+| `WEBSOCKET_MAX_CONNECTIONS` | `1000` | Global cap on user sockets |
+| `WEBSOCKET_ADMISSION_LIMIT` | `100` | Socket opens allowed per window |
+| `WEBSOCKET_ADMISSION_WINDOW_SECONDS` | `10` | That window |
+| `WEBSOCKET_ADMISSION_DELAY_SECONDS` | `0.1` | Random jitter before admission, to smooth reconnect storms |
+| `UPDATE_EXPIRATION` | `604800` | Update lifetime in seconds |
+| `MEDIA_URL` | `https://media.null.com` | Media server base URL |
+| `MAX_MEDIA_SIZE` | `1073741824` | Largest upload a token may be issued for (bytes) |
+| `HOURS_MEDIA_TYPES` | *(empty)* | Comma-separated media types that get 48 h tokens instead of 24 h |
+| `UPLOAD_PRIVATE_KEY` | *(empty)* | Media signing seed: 64 hex chars, or base64/base64url of the raw 32 bytes |
+
+---
+
+## 7. Authentication and tokens
+
+### 7.1 Sign-in (two steps)
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant R as Redis
+    C->>S: POST /api/auth/server-entry with passport and user id
+    S->>S: verify passport with Null Service key
+    S->>R: SET challenge, 60 s, NX
+    S-->>C: challenge_id, challenge, expires_in
+    C->>S: POST /api/auth/server-challenge with signed challenge
+    S->>R: GETDEL challenge, single use
+    S->>S: verify Ed25519 signature with passport pub key
+    S-->>C: access_token, refresh_token, expires
 ```
 
-`require_jwe_auth` validates the token, requires token type `access`, and exposes the authenticated subject as `user["sub"]`. The subject is also placed on `request.state.user_id`, allowing rate limits to be keyed by authenticated user rather than only by IP.
+**Step 1 — `POST /api/auth/server-entry`**
 
-### Challenge-based sign-in
-
-The user entry flow is two-step:
-
-1. `POST /api/auth/server-entry` submits a signed passport and returns a short-lived challenge.
-2. `POST /api/auth/server-challenge` submits a signature over that challenge and returns an access/refresh pair.
-
-Challenges are stored in Redis for 60 seconds and are consumed with `GETDEL`, so a challenge is single-use. The current implementation verifies Ed25519 signatures from the passport and answer.
-
-### Refresh and revocation
-
-Refresh-token rotation and reuse detection are implemented in `app/utility/auth.py`. Treat refresh tokens as credentials. Store them securely on the client, never place them in URLs, and never log them.
-
-### Annotator and admin credentials
-
-Annotator tokens use a distinct token type and are checked by `require_annotator_auth`. They cannot be used as ordinary user access tokens. Admin routes have their own login and authorization code in `app/routes/admin.py`.
-
-## Messaging
-
-### Message models
-
-`Message` is the client-to-server input model. It includes:
-
-- `recipient_ids`: up to 1,000 recipients.
-- `serverId`: destination server identity.
-- `messageId` and `logicalId`.
-- `conversationId`.
-- `messageType`.
-- message body and optional ordering information.
-- a nonce and sender sequence.
-
-`MessageEmit` is the server-emitted form. It adds sender, timestamp, protocol-version, and server metadata. `MessageType` is an integer enum covering normal messages, media, key exchange, read/received signals, reactions, moderation events, calls, and update/annotation messages.
-
-### Sending
-
-`POST /api/message` accepts a `Message` and returns a delivery summary. The server builds one `MessageEmit`, stores a copy for every recipient, and appends a local Redis Stream entry when the target server is the current server. If the target is remote, it signs and forwards a `FederationEnvelope`.
-
-The WebSocket route accepts the same `Message` shape in a client frame and calls the same `deliver_message` function. REST and WebSocket sends therefore share storage and forwarding behavior.
-
-### Receiving and acknowledgment
-
-`GET /api/messages` returns all message payloads indexed for the authenticated user. The server stores each payload under a user-scoped key and records its ID in a user-scoped Redis set.
-
-`POST /api/messages/ack` accepts a JSON array of message IDs:
-
-```http
-POST /api/messages/ack
-Authorization: Bearer <access_token>
-Content-Type: application/json
-
-["message-id-1", "message-id-2"]
+```json
+{ "passport_token": "<payload>.<sig>", "userId": "<sub in passport>", "invite_pin": "optional" }
 ```
 
-The handler deletes the corresponding message keys and removes the IDs from the user index. Acknowledgment is therefore the operation that drains the pull buffer.
+Checks, in order: private-server pin present → passport signature and expiry (403 on failure)
+→ `userId` equals the passport `sub` → per-IP/user limiter (10 per minute, 429). Returns:
 
-There is currently no dynamic single-message delete route such as `DELETE /api/messages/{message_id}`. A client that needs to remove one buffered message must currently call the batch acknowledgment route with a one-element list.
+```json
+{ "challenge_id": "…", "challenge": "<base64url 32 bytes>", "expires_in": 60 }
+```
 
-### Important stream behavior
+**Step 2 — `POST /api/auth/server-challenge`**
 
-Message delivery uses two Redis structures:
+```json
+{ "challenge_id": "…", "answer": "<base64url Ed25519 signature over the raw challenge bytes>" }
+```
 
-1. A per-user indexed payload store used by `GET /api/messages` and the WebSocket backlog flush.
-2. A per-user Redis Stream used for live WebSocket delivery.
+The challenge is deleted on first read, so a wrong answer burns it. Returns:
 
-Acknowledgment deletes the indexed payload copy. It does not delete historical Redis Stream entries. The user WebSocket reads the stream using a cursor and queues payloads for the socket writer. Clients should acknowledge a message only after they have durably accepted it locally. The same message may be observed more than once around reconnect boundaries; clients should deduplicate by `messageId`.
+```json
+{ "access_token": "…", "refresh_token": "…", "expires": 86400 }
+```
 
-Message payloads expire after seven days, and streams are capped at approximately 1,000 entries using Redis Stream `MAXLEN` trimming.
+### 7.2 Token types
 
-## Federation
+All are HS256 JWTs signed with `JWE_SECRET` and distinguished by a `type` claim. A token of one
+type is rejected by every other type's dependency.
 
-Federation is server-to-server communication, separate from user authentication. A federated envelope contains:
+| `type` | Used for | Lifetime | Dependency |
+|---|---|---|---|
+| `access` | User API and user WebSocket | 24 h | `require_jwe_auth` |
+| `refresh_token` | Obtaining a new session | 7 days (user), 3–30 days (annotator) | `verify_refresh_token` |
+| `annotator` | Annotator routes | 10 days at login, 24 h on refresh | `require_annotator_auth` |
+| `admin` | Admin routes | `JWE_EXP_MINUTES` (60) | `require_admin_auth` |
 
-- the sending `serverId`;
-- a `MessageEmit`;
-- the recipients;
-- a timestamp;
-- a random nonce;
-- an Ed25519 signature over all fields except the signature itself.
+Claims: `sub`, `iat`, `exp`, `type`; access/refresh also carry `jti` (the session id); refresh
+carries `rid` (this specific token's Redis row).
 
-The receiving server resolves the sender in its cached directory. It does not trust a public key supplied by the request. It then checks timestamp freshness, records the nonce atomically in Redis, verifies the signature, and delivers the message to local recipients.
+**Refresh rotation** with reuse detection is implemented in `app/utility/auth.py`
+(`rotate_refresh_token`, `revoke_session`): a refresh token is consumed on use, and presenting an
+already-consumed one blocks the whole session. No user-facing refresh route is currently mounted.
+Revocation is checked at refresh time, so an **access token stays valid until it expires (24 h)**
+even after logout.
 
-### Peer directory
+### 7.3 Invitations
 
-`app/utility/peers.py` refreshes a directory response and merges valid entries into the Redis hash `s2s:peers`. A directory outage does not erase an existing cache. Entries contain a server ID, an absolute HTTP(S) URL, and a base64 public key.
+`SERVER_TYPE=private` requires `invite_pin` on server entry. See the
+[known gaps](#19-security-notes-and-known-gaps): at present only its *presence* is checked.
 
-### REST-to-WebSocket escalation
+---
 
-Normal forwarding starts over HTTP. The peer manager counts recent sends and can claim one outbound socket per peer when traffic crosses the configured threshold. Redis claims prevent multiple Uvicorn workers from opening competing sockets to the same peer. An idle peer socket is closed after `S2S_WS_IDLE_SECONDS`.
+## 8. Messaging
 
-### Federation trust boundary
+### 8.1 The `Message` model (client → server)
 
-Federation private keys and user-session signing keys are separate. A federation key authenticates server envelopes; it must not be reused as the user-token secret. Directory data is public by design, but the private half of every Ed25519 pair must remain secret.
+| Field | Type | Notes |
+|---|---|---|
+| `recipient_ids` | `[{userId ≤36, userName? ≤50}]` | 1 to 1,000 recipients |
+| `serverId` | string | Destination server. Equal to `SERVER_ID` ⇒ local delivery; otherwise forwarded to that peer |
+| `messageId` | string ≤ 36 | Client-chosen; the recipient dedupes on it |
+| `logicalId` | string ≤ 36 | Groups edits/versions of one logical message |
+| `conversationId` | string ≤ 36 | |
+| `messageType` | integer | See below |
+| `message` | string ≤ 10,000 | Opaque to the server |
+| `messageOrder` | integer? | Optional ordering hint |
+| `nonce` | string ≤ 36 | |
+| `senderSequence` | integer | Per-sender counter |
 
-## Updates and annotation
+The server adds `sender_id` (from the token), `timestamp`, `protocolVersion` and `serverId`
+to produce the `MessageEmit` that recipients receive.
 
-Updates are non-encrypted public post bodies in the current model. `POST /api/updates` stores the update with a TTL and appends its ID to the annotator stream.
+**`messageType` values**
 
-Annotators connect to `GET /api/updates/subscribe` using an annotator token. The endpoint is an SSE stream. It sends keepalive comments when idle and includes the Redis stream ID as the SSE event ID.
+| Range | Meaning |
+|---|---|
+| 0–2 | `exchange`, `message`, `media` |
+| 3–8 | `ping`, `pong`, `join`, `leave`, `metadata`, `error` |
+| 9–11 | `keys`, `read`, `received` |
+| 12–16 | `polls`, `poll_vote`, `poll_close`, `pin`, `unpin` |
+| 17–19 | `edit`, `delete`, `thread_reply` |
+| 20–23 | `link_preview`, `location`, `contact_card`, `sticker` |
+| 24–27 | `typing_start`, `typing_stop`, `reaction_add`, `reaction_remove` |
+| 28–32 | `room_rename`, `room_avatar_update`, `user_mute`, `user_kick`, `user_ban` |
+| 33–35 | `call_start`, `call_end`, `webrtc_signal` |
+| 36–37 | `annotation`, `updates` |
 
-`POST /api/updates/ack` locates the stream entry by `update_id`, acknowledges it for the annotator consumer group, and removes it from the stream. This is separate from deleting the update body: annotation can still read the body from its update key after the stream event has been acknowledged.
+### 8.2 Sending
 
-`POST /api/annotation` reads the update, adds category and safety annotations, re-saves it with a fresh TTL, and indexes it into global, category, hashtag, and author sets/lists. Feed and interaction routes then use those indexes.
+`POST /api/message` (or the same JSON over the WebSocket) returns:
 
-## Media and server directory
+```json
+{ "messageId": "…", "timestamp": 1760000000, "forwarded": [], "forward_errors": {} }
+```
 
-The server directory has two related concepts:
+Order of operations:
 
-- User-facing server records in `app/routes/servers.py`, returned through `GET /api/servers`.
-- Federation peer records in `app/routes/federation.py`, returned through `GET /api/federation/servers`.
+1. Build one `MessageEmit`.
+2. **SQL:** write one `message_bodies` row and one `inbox` row per recipient, in one transaction. A recipient who already holds this `(recipient, messageId)` is skipped, so a retry is safe.
+3. **Local destination:** `XADD` the payload to each recipient's Redis stream (live delivery).
+4. **Remote destination:** sign an envelope and forward it to the peer ([Federation](#9-federation)). A forwarding failure is reported in `forward_errors` and does **not** fail the request.
 
-The federation directory intentionally exposes only addressing and public-key information. It is not the same Pydantic model as the user-facing server record.
+> **Behaviour kept from the original design:** the local inbox rows are written even when the
+> destination is another server. Those recipients live elsewhere and will never pull them here,
+> so the rows simply expire after 7 days.
 
-Server registration is an OTP flow:
+### 8.3 Receiving and acknowledging
 
-1. `POST /api/register-server-pre` validates the submitted owner information and creates a five-minute OTP.
-2. `POST /api/register-server-post` verifies the OTP, hashes sensitive identifiers, allocates a server ID, and saves the record.
+| | |
+|---|---|
+| `GET /api/messages` | Everything unexpired in the caller's inbox, oldest arrival first. One query. |
+| `POST /api/messages/ack` | Body: JSON array of up to 100 `messageId`s. Deletes the caller's inbox rows, then any body no inbox row references. Returns `{"deleted": n}`. Scoped by recipient: you can only ack your own. |
 
-The current development OTP sender prints the OTP to stdout. Replace this provider before treating the registration path as production-ready.
+**Contract for clients:** acknowledge a message only *after* persisting it locally; deduplicate on
+`messageId`. Delivery is at-least-once, and the same message can legitimately arrive twice around a
+reconnect (the stream cursor is pinned *before* the backlog flush so nothing is missed).
 
-## HTTP API reference
+### 8.4 User WebSocket — `/api/messages/ws`
 
-All paths below are relative to the service origin. Except where noted, `/api` is required and a user Bearer token is expected.
+**Connect** with `Authorization: Bearer <access_token>`, or `?token=<access_token>` where headers
+cannot be set.
 
-### Authentication
+Admission, in order: per-window admission limit → token present → token valid → accept →
+single-connection lease → global connection cap.
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/api/auth/server-entry` | No | Verify passport and issue challenge |
-| `POST` | `/api/auth/server-challenge` | No | Verify challenge answer and issue session tokens |
+| Rejection | Where | What the client sees |
+|---|---|---|
+| Admission limit, missing token, invalid token | Before `accept` | Handshake refused (HTTP 403 at the ASGI layer); the reason is only in server logs |
+| Already connected elsewhere | After `accept` | Close code **1009** |
+| Global cap reached | After `accept` | Close code **1013** |
 
-### Messaging and presence
+**Frames from the client**
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/api/message` | User | Send one message document |
-| `POST` | `/api/presence` | User | Check online state for a list of user IDs |
-| `GET` | `/api/messages` | User | Pull buffered message payloads |
-| `POST` | `/api/messages/ack` | User | Delete buffered messages by ID list |
-| `WS` | `/api/messages/ws` | User token | Bidirectional live messaging |
+| Frame | Response |
+|---|---|
+| `{"type":"ping"}` | `{"type":"pong"}` |
+| A `Message` document | `{"message_sent": {…send result…}}` or `{"error":"invalid message"}` |
 
-### Updates and annotation
+**Frames from the server**
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/api/updates` | User | Publish an update |
-| `GET` | `/api/updates/subscribe` | Annotator | Consume update SSE events |
-| `POST` | `/api/updates/ack` | Annotator | Acknowledge an annotator stream item |
-| `POST` | `/api/annotation` | Annotator | Save annotations for an update |
-| `POST` | `/api/get_updates` | User | Query the update feed |
-| `POST` | `/api/comment_to_post` | User | Add a top-level comment |
-| `POST` | `/api/comment_to_comment` | User | Reply to a comment |
-| `POST` | `/api/check_comments` | User | Read comments |
-| `POST` | `/api/check_update_progress` | User | Read views/likes/follows/dislikes |
-| `POST` | `/api/mark_update_read` | User | Record update interaction state |
+```json
+{ "message": { "sender_id": "…", "messageId": "…", "…": "…" } }
+```
 
-### Servers and media
+On connect the server first flushes the SQL inbox backlog, then streams live from Redis.
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/servers` | User | List user-visible server records |
-| `POST` | `/api/register-server-pre` | IP/registration checks | Request registration OTP |
-| `POST` | `/api/register-server-post` | OTP | Complete server registration |
-| `POST` | `/api/servers/{server_id}/media-url/otp` | Server owner | Request media URL change OTP |
-| `POST` | `/api/servers/{server_id}/media-url` | Server owner/OTP | Change media URL |
-| `POST` | `/api/send-media` | User | Send media metadata/handoff |
-| `POST` | `/api/receive_media` | User | Receive media metadata/handoff |
+**Presence.** One user holds one live socket. Presence is a Redis lease of
+`PRESENCE_TTL_SECONDS` (20 s), refreshed by every frame in either direction. **Clients should send
+a ping about every 10 s**: if the lease lapses while the socket is still open, the same user could
+open a second socket.
 
-### Administration and annotator sessions
+`POST /api/presence` takes up to 100 user ids and returns `{"<id>": true|false}`.
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/api/admin_login` | Admin credentials | Issue admin session |
-| `GET` | `/api/presence/count` | Admin | Count active user presence leases |
-| `POST` | `/api/annotator_login` | Annotator credentials | Issue annotator token |
-| `POST` | `/api/annotator_refresh` | Annotator refresh | Refresh annotator session |
+---
 
-### Federation
+## 9. Federation
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/federation/servers` | Public | Return cached federation peers |
-| `POST` | `/api/federation/messages` | Signed envelope | Receive one federated delivery |
-| `WS` | `/api/federation/ws` | Signed first frame | Receive authenticated federated frames |
+Two servers exchange a **signed envelope**:
 
-## WebSocket reference
+```json
+{
+  "senderId": "server_a",
+  "message": { "…": "the MessageEmit" },
+  "recipients": [{ "userId": "…", "userName": "…" }],
+  "timestamp": 1760000000,
+  "nonce": "<random hex, ≤ 64>",
+  "signature": "<base64 Ed25519 signature>"
+}
+```
 
-### User socket
+### 9.1 Signing
 
-Connect to `/api/messages/ws` with either:
+The signature covers `{senderId, message, recipients, timestamp, nonce}` serialised as canonical
+JSON: `sort_keys=True`, separators `(",", ":")`, `ensure_ascii=False`, UTF-8. `recipients` is
+**inside** the signed set on purpose, since `MessageEmit` carries no recipient list and a forwarder
+could otherwise rewrite who a message is for. Peer public keys are base64 of the raw 32 bytes.
+
+### 9.2 Verification (receiver)
+
+All four must pass, in this order, otherwise HTTP 401 (or a closed socket):
+
+1. `senderId` is in the local peer table. **The key comes from the directory cache, never from the request.**
+2. `|now − timestamp| ≤ FEDERATION_CLOCK_SKEW_SECONDS`.
+3. The nonce has not been seen (atomic `ZADD NX`, kept for `FEDERATION_NONCE_TTL_SECONDS`).
+4. The Ed25519 signature verifies.
+
+A verified envelope is delivered with `deliver_inbound`, which has **no forward branch**: an
+inbound message is delivered once and stops, so messages cannot loop between servers.
+
+### 9.3 Transports
+
+| Transport | Endpoint | Notes |
+|---|---|---|
+| REST | `POST /api/federation/messages` | One envelope per request. Default. |
+| WebSocket | `/api/federation/ws` | First frame must be a valid envelope within **10 s**; optional `x-federation-sender` header must match it. Later frames are each authenticated; a bad frame is dropped without closing the link. Closes after `S2S_WS_IDLE_SECONDS + 30` of silence. |
+
+**Escalation.** Sending starts over REST. When sends to one peer exceed `S2S_REST_THRESHOLD` within
+`S2S_REST_WINDOW_SECONDS`, the sender opens one WebSocket to that peer. A Redis claim ensures only
+**one worker** opens a link per peer. There is no keepalive; the sweeper closes links idle for
+`S2S_WS_IDLE_SECONDS`, after which traffic returns to REST and has to earn a socket again. If the
+peer refuses WebSockets, sending falls back to REST and the counter resets so the failure is not
+retried on every message.
+
+### 9.4 The peer directory
+
+- On boot and every `DIRECTORY_REFRESH_SECONDS`, the server `GET`s `DIRECTORY_URL` (accepts `{"servers":[…]}` or a bare list) and **merges** valid entries into the `peers` table.
+- It is a **merge, never a replace**. A peer missing from one response keeps its row, so a directory outage cannot empty the routing table under in-flight messages. One malformed entry is skipped, not fatal.
+- Concurrent refreshes from several workers are safe: a lost insert race rolls back and retries once.
+- Lookups use a **60 s per-worker cache** (misses included, capped at 1,024 entries). A refresh clears its own worker's cache; other workers catch up within 60 s.
+- `GET /api/federation/servers` publishes ids, URLs and public keys (never anything private), plus this server's own entry when `SERVER_PUBLIC_URL` is set. It is unauthenticated because the directory application must read it.
+
+The directory is a **trust anchor**: whoever controls it controls which keys are accepted.
+
+---
+
+## 10. Updates, comments and annotation
+
+Updates are **public and unencrypted**. A post is invisible in feeds until an annotator labels it.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant S as Server
+    participant D as SQL
+    participant R as Redis queue
+    participant N as Annotator
+    U->>S: POST /api/updates
+    S->>D: insert row, annotated false
+    S->>R: XADD update id
+    N->>S: GET /api/updates/subscribe
+    S-->>N: SSE event with the post
+    N->>S: POST /api/annotation
+    S->>D: set category, labels, annotated true
+    N->>S: POST /api/updates/ack
+    U->>S: POST /api/get_updates
+    S-->>U: annotated posts, newest first
+```
+
+### 10.1 Posting — `POST /api/updates`
+
+```json
+{
+  "nickname": "≤15 chars",
+  "text": "≤10,000 chars",
+  "category": "<one of the Categories enum>",
+  "hashtag": "≤100 chars",
+  "media": { "media_url": "≤400", "media_type": "≤10", "media_description": "≤300" }
+}
+```
+
+The author is taken from the token and stored server-side. The response includes `update_id`,
+`annotated: false`, and `expires` — **the lifetime in seconds**, not an absolute timestamp. If the
+annotator-queue write fails, the row is deleted so no post is stranded.
+
+### 10.2 The feed — `POST /api/get_updates`
+
+| Field | Meaning |
+|---|---|
+| `category` | One category |
+| `categories` | Up to 50 categories |
+| `hashtags` | Up to 10 hashtags, each ≤ 20 chars |
+| `user_ids` | Up to 100 authors |
+| `before` | **Offset** (not a timestamp), 0–500 |
+| `limit` | Page size, default 20, max 500 |
+
+Exactly one filter applies, in this precedence: `category` → `categories` → `hashtags` → `user_ids`
+→ none (everything). Results are **annotated posts only, newest first**, one query. Each item:
+`update_id, nickname, media, text, category, hashtag, annotated, annotations, safety`. The author id
+is deliberately **not** exposed in the feed.
+
+Offsets shift as new posts arrive, so a client paging a live feed can see a repeat. Offsets above
+500 are rejected.
+
+### 10.3 Comments
+
+| Route | Behaviour |
+|---|---|
+| `POST /api/comment_to_post` | Top-level comment. Extends the post's expiry. 404 if the post is missing/expired. |
+| `POST /api/comment_to_comment` | Requires `reply_to`, which must be a comment **on the same update**. Extends the post's expiry. |
+| `POST /api/check_comments?update_id=…` | All comments and replies, oldest first. |
+
+Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "text" }`. Responses include
+`comment_id`, `user_id`, `reply_to` and `at_user`, so replies keep their parent.
+
+### 10.4 Progress and interaction
+
+- `POST /api/check_update_progress?update_id=…` → `{views, likes, follows, dislikes}`. **404 until the post is annotated.**
+- `POST /api/mark_update_read` with `{update_id, like?, follow?, dislike?, unfollow?}`. A view counts **once per user per update** (the composite primary key on `update_views` is the guard); counters change with atomic `col = col + 1` updates. `unfollow` is accepted but has no effect. Likes, follows and dislikes are **not** deduplicated.
+
+### 10.5 Annotator routes
+
+| Route | Purpose |
+|---|---|
+| `POST /api/annotator_login` | `{annotator_id, annotator_password}` → `{access_token, refresh_token}` |
+| `POST /api/annotator_refresh` | Refresh-token bearer → new pair |
+| `GET /api/updates/subscribe` | SSE stream (below) |
+| `POST /api/updates/ack` | `{update_id}` → removes it from the queue |
+| `POST /api/annotation` | Applies the labels |
+
+**SSE event**
 
 ```text
-Authorization: Bearer <access_token>
+id: <redis stream id>
+event: update
+data: {"update_id","user_id","nickname","media","text","category","hashtag"}
+
+: keepalive          ← every 15 s when idle
 ```
 
-or, where a client cannot set headers:
+Unacknowledged events are replayed from the pending list when the annotator reconnects.
+
+**Annotation body** (`SentAnnotations`):
+
+```json
+{
+  "update_id": "…",
+  "user_id": "ignored — the author was fixed at post time",
+  "category": "final category",
+  "annotations": [{ "category": "…", "score": 0.0 }],
+  "safety": {
+    "schema_version": "1.0",
+    "flags": [{ "name": "…", "intensity_percent": 0, "severity_percent": 0,
+                "subcategories": [{ "name": "…", "intensity_percent": 0 }] }],
+    "context": { "stance": "endorsed|quoted|condemned|educational|fictional|descriptive|unclear" }
+  }
+}
+```
+
+Annotation is one idempotent `UPDATE`: it is safe to repeat, **preserves the counters**, and
+refreshes the expiry. It returns 404 if the update is missing or expired.
+
+---
+
+## 11. Media signed URLs
+
+The server never handles file bytes. It issues **signed URLs** that a separate media server honours.
+
+### 11.1 Format
 
 ```text
-/api/messages/ws?token=<access_token>
+<MEDIA_URL>/<server_name>/<action>/<base64url(payload)>.<base64url(signature)>
 ```
 
-The socket is bidirectional. A client can send:
+`action` is `upload` or `download`. The signature (Ed25519) covers the **exact payload bytes in the
+URL**, so the verifier never re-serialises JSON. The payload is **signed, not encrypted**: anyone
+holding the URL can read it.
 
-```json
-{"type":"ping"}
-```
+| Action | Payload fields |
+|---|---|
+| `upload` | `file_id` (new UUID), `media_type`, `size` (the cap), `action`, `name`, `expires` |
+| `download` | `file_id`, `size`, `action`, `expires` (48 h) |
 
-and receives:
+Tokens last 24 h, or 48 h for types listed in `HOURS_MEDIA_TYPES`. `size` must be positive and not
+exceed `MAX_MEDIA_SIZE`.
 
-```json
-{"type":"pong"}
-```
+### 11.2 What the media server must do
 
-It can also send a normal `Message` document. The server responds with a `message_sent` result. Inbound messages are sent as:
+`app/utility/media_token.py` depends only on `cryptography`, so the media server can copy it as-is.
 
-```json
-{"message": {"sender_id":"...", "messageId":"..."}}
-```
+1. `decode_token(token, public_key, action=<from the URL path>)`. This checks signature, action and expiry, and raises `MediaTokenError` otherwise. A download token must never work on an upload path.
+2. **Upload:** reject bodies larger than `payload["size"]`, and accept each `file_id` **once** (tokens are reusable until expiry).
+3. **Download:** serve the file named by `file_id`, using the stored file's real size.
 
-The server permits one live user socket per user. A second connection is rejected, and global admission limits protect the process from connection floods. The socket refreshes the user's presence lease as traffic arrives.
-
-### Federation socket
-
-The federation socket is not authenticated with a user JWT. The first text frame must be a valid signed `FederationEnvelope`. A peer may also send `x-federation-sender`; if present, it must match the envelope sender. Later frames are independently authenticated. Bad frames are logged and dropped without necessarily closing an already authenticated link.
-
-## Redis data model
-
-The following keys are central to the current implementation. Redis is shared state, so use a namespace or separate Redis database when running multiple unrelated environments.
-
-| Key pattern | Type | Meaning | Lifetime |
-| --- | --- | --- | --- |
-| `db:messages:{user_id}:{message_id}` | String | Buffered emitted message payload | 7 days |
-| `db:messages:index:{user_id}` | Set | Message IDs buffered for a user | Depends on members |
-| `stream:messages:{user_id}` | Stream | Local live-delivery history | Approx. 1,000 entries |
-| `online:users` | Sorted set | User presence lease scores | Pruned by score |
-| `websocket:active` | Sorted set | Active connection lease scores | Pruned by score |
-| `websocket:user:{user_id}` | String | Current user connection ID | Presence TTL |
-| `s2s:peers` | Hash | Cached federation peer records | Persistent until replaced |
-| `s2s:nonce:{sender_id}` | Sorted set | Federation replay nonces | Nonce TTL |
-| `updates:annotator` | Stream | Pending update events | Explicitly acknowledged/deleted |
-| `update:{update_id}` | String | Update JSON body | `UPDATE_EXPIRATION` |
-| `comments:{update_id}` | List/collection | Comments for an update | Application-managed |
-| `progress:{update_id}` | Hash | Interaction counters | Update expiration |
-| `null:auth:challenge:{id}` | String | One-time sign-in challenge | 60 seconds |
-| `refresh:{id}` | String | Refresh session state | Refresh lifetime |
-
-Redis is not a backup. For production, configure persistence, monitoring, access control, and a recovery plan appropriate to the durability requirements of the deployment.
-
-## Security model
-
-The intended security boundaries are:
-
-- User API routes trust only a verified access token subject.
-- User message storage is keyed by the authenticated subject, so a caller cannot choose another user's buffer key through the public route.
-- Federation trusts only a peer public key obtained from the local directory cache.
-- Federation envelopes are signed, time-bounded, and nonce-protected against replay.
-- Server authentication keys and federation keys are distinct key domains.
-- OTP values have short lifetimes and limited verification attempts.
-- Rate limiting uses Redis Lua scripts to make counter updates atomic.
-- Request bodies are restricted to JSON and capped at 20,000 bytes by middleware.
-
-### Production hardening checklist
-
-Before production deployment, review at least the following:
-
-- Replace every example or development secret with generated secret material.
-- Remove any committed `.env` file and rotate credentials that have ever been exposed.
-- Restrict CORS origins instead of allowing `*`.
-- Put the service behind TLS and a proxy with appropriate WebSocket and SSE timeouts.
-- Replace the development OTP printer with a real provider.
-- Confirm that client logs never include access tokens, refresh tokens, private keys, or plaintext that should remain private.
-- Configure Redis authentication/TLS, persistence, memory limits, and key eviction policy.
-- Review the public federation directory and peer-key rotation process.
-- Add automated tests for authentication, message ownership, federation replay, and route authorization.
-- Review the request-size limit for all media-related routes; the global middleware limit applies to request bodies.
-
-## Rate limiting and request limits
-
-`app/rules.py` maps paths to staged limits such as `60-1_200-5`. Each pair means a request count followed by a window in minutes. The limiter uses a Redis Lua script and generally keys authenticated requests by user ID, falling back to IP address and a stable user-agent digest.
-
-Important application-level limits include:
-
-- Body size: 20,000 bytes.
-- Body read timeout: 5 seconds.
-- Recipients per message: 1,000.
-- Message pull acknowledgment body: 100 IDs.
-- Message stream maximum length: approximately 1,000 entries.
-- Presence query IDs: 100.
-- User WebSocket admission: 100 connection attempts per 10-second window by default.
-- One active user WebSocket connection per user.
-
-Rate-limit behavior returns HTTP 429 after a bounded delay. WebSockets bypass HTTP middleware and enforce admission separately in their route code.
-
-## Background tasks and shutdown
-
-The process owns long-lived tasks for:
-
-- refreshing the federation directory;
-- sweeping stale server-to-server socket state;
-- maintaining outbound peer connections where escalation is active.
-
-Uvicorn reload mode starts and stops application processes repeatedly. Use it for development only, and make sure Redis keys from previous runs do not confuse local testing. Graceful shutdown cancels the tasks and closes Redis, but external clients should still tolerate reconnects and duplicate message observations.
-
-## Scripts and bot harness
-
-The script-specific guide is in [scripts/README.md](scripts/README.md). The most useful commands are:
+Register this server's public key with the media server:
 
 ```bash
-python scripts/auto_bot.py --bots 3 --run-for 60
-python scripts/auto_bot.py --target-user <user-id> --target-public-key <base64-key>
-python scripts/auto_bot.py --bots 4 --handshake --run-for 120
-python scripts/create_root_user.py
-python scripts/create_server_keys.py
-python scripts/create_federation_keys.py
+python -c "from app.routes.media import _load_signing_key; from app.utility.media_token import public_key_b64u; print(public_key_b64u(_load_signing_key()))"
 ```
 
-The bot writes account records, request logs, inbox/outbox logs, and per-bot cryptographic state below its configured data directory. Treat those files as sensitive: the bot intentionally records information that can include tokens, keys, message content, and session state.
+If `UPLOAD_PRIVATE_KEY` is missing or invalid, only the media routes return 500; the rest of the
+server boots normally.
 
-## Development workflow
+---
 
-### Start the service
+## 12. Admin
+
+Admins can **view, not act**. There is no kick, ban or delete. Blocking is configured through the environment.
+
+| Route | Auth | Purpose |
+|---|---|---|
+| `POST /api/admin/admin_login` | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | Returns `{access_token, expires}`. Compared in constant time. Tokens are `type=admin`, valid for `JWE_EXP_MINUTES`, not refreshable. |
+| `GET /api/admin/presence/count` | Admin token | `{"online": n}`, the number of live presence leases |
+
+Admin tokens are rejected by user routes, and user tokens are rejected by admin routes.
+
+---
+
+## 13. HTTP and WebSocket API reference
+
+All paths are under `/api` unless noted. "Rule" is the key in `app/rules.py`.
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `GET` | `/` *(no prefix)* | none | Health |
+| `POST` | `/auth/server-entry` | none | Passport → challenge |
+| `POST` | `/auth/server-challenge` | none | Signed challenge → session |
+| `POST` | `/message` | user | Send a message |
+| `GET` | `/messages` | user | Pull inbox |
+| `POST` | `/messages/ack` | user | Acknowledge (≤ 100 ids) |
+| `POST` | `/presence` | user | Online state for ≤ 100 users |
+| `WS` | `/messages/ws` | user token | Live messaging |
+| `POST` | `/updates` | user | Publish an update |
+| `POST` | `/get_updates` | user | Feed query |
+| `POST` | `/comment_to_post` | user | Comment |
+| `POST` | `/comment_to_comment` | user | Reply |
+| `POST` | `/check_comments?update_id=` | user | Read comments |
+| `POST` | `/check_update_progress?update_id=` | user | Read counters |
+| `POST` | `/mark_update_read` | user | View / like / follow / dislike |
+| `POST` | `/send-media`, `/receive_media` | user | Signed media URLs *(router must be mounted, see gaps)* |
+| `POST` | `/annotator_login`, `/annotator_refresh` | credentials / refresh | Annotator session |
+| `GET` | `/updates/subscribe` | annotator | SSE feed |
+| `POST` | `/updates/ack`, `/annotation` | annotator | Queue ack, labels |
+| `POST` | `/admin/admin_login` | admin credentials | Admin token |
+| `GET` | `/admin/presence/count` | admin | Online count |
+| `GET` | `/federation/servers` | none | Public peer list |
+| `POST` | `/federation/messages` | signed envelope | Inbound federated message |
+| `WS` | `/federation/ws` | signed first frame | Inbound federated frames |
+
+Errors are JSON: `{"detail": …}`. Unhandled errors return `500 {"detail":"Internal server error","request_id":"…"}`.
+Every response carries an `x-request-id` header (a supplied value is honoured only if it matches `[A-Za-z0-9_-]{1,64}`).
+
+---
+
+## 14. Request pipeline, limits and rate limiting
+
+### 14.1 Hard limits
+
+| Limit | Value | Result |
+|---|---|---|
+| Request body | 20,000 bytes | 413 |
+| Body read time | 5 s | 408 |
+| Content type (requests with a body) | `application/json` or `+json` | 415 |
+| Recipients per message | 1,000 | 422 |
+| Message / update / comment text | 10,000 chars (comments: body limit) | 422 |
+| Ack body | 100 ids | 422 |
+| Presence query | 100 ids | 422 |
+| Live stream per user | ≈ 1,000 entries | trimmed |
+| User WebSocket | 1 per user, `WEBSOCKET_MAX_CONNECTIONS` total | 1009 / 1013 |
+
+The global 20,000-byte cap applies to **every** HTTP body, including media routes.
+
+### 14.2 Staged rate limits
+
+Rules in `app/rules.py` use `count-minutes_count-minutes_…`. Tiers **escalate**: when the current
+window's count is used up the limiter moves to the next tier, and only denies once the last tier is
+exhausted. `5-1_10-5_20-15` means 5 per minute, then 10 per 5 minutes, then 20 per 15 minutes, then
+denied. Denial returns `429 {"detail":"Too many requests"}` after a deliberate delay of
+`min((stage+1)·1.5, 6)` seconds. Counters are atomic (a Redis Lua script) and shared by all workers.
+
+Key rules: `/api/message` `60-1_300-5_1000-30` · `/api/messages` `60-1_200-5_500-30` ·
+`/api/updates` `10-1_30-5_60-15` · `/api/get_updates` `30-1_100-5` · admin and annotator login
+`5-1_10-5_20-15` · `/api/federation/messages` `600-1_3000-5_10000-30`.
+
+> **Important — how limits are keyed today.** The limiter runs *before* authentication, so it cannot
+> see the user. Every limit is currently keyed by **IP + a hash of the User-Agent**, not by user,
+> and all users behind one NAT share one budget. See [known gaps](#19-security-notes-and-known-gaps).
+
+Other limiters: sign-in entry (10/min per IP+user, in-route), OTP/SMS (3 per phone per 10 min and
+5 per IP per hour, sliding window), WebSocket admission (per window, per family).
+
+---
+
+## 15. Lifecycle and background tasks
+
+**Startup**
+
+1. Connect Redis (fails fast if unreachable).
+2. `check_db()`: fails fast if the database is unreachable or unmigrated.
+3. Start the DB sweeper.
+4. Fetch the peer directory once, then start the refresh loop.
+5. Start the peer-socket idle sweeper.
+
+**Shutdown:** stop peer sockets and loops → stop the DB sweeper → dispose the DB engine → close Redis.
+
+| Task | Interval | Does |
+|---|---|---|
+| DB sweeper | 60 s | Deletes expired `updates` and `message_bodies` (children cascade) |
+| Directory refresh | `DIRECTORY_REFRESH_SECONDS` (≥ 60) | Merges peers from the directory |
+| Peer-socket sweeper | `S2S_WS_IDLE_SWEEP_SECONDS` (15) | Closes idle outbound sockets |
+
+Each worker process runs its own copy of each task; all are safe to run concurrently.
+
+---
+
+## 16. Logging
+
+One logger (`worker_logger`) writes to stdout. A formatter redacts secrets from every record and
+exception traceback: bearer tokens, JWT-shaped strings and URL-embedded passwords. Redaction of
+exception detail and validation errors also runs by key name (`password`, `token`, `otp`,
+`passport`, `phone`, `email`, `answer`, `invite_pin`, `secret`, …).
+
+Request logs record **metadata only**: request id, method, path, status, duration. Bodies are never
+read for logging. Keep it that way, and never log message text, tokens or keys.
+
+---
+
+## 17. Deployment
+
+### Process
 
 ```bash
-uvicorn app.main:app --reload
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
 ```
 
-### Inspect the API contract
+Multiple workers are supported: presence acquisition is one atomic Lua script, the rate limiter and
+nonces are shared in Redis, and only one worker escalates to a given peer. The peer cache is
+per-worker (60 s staleness).
 
-Open `http://127.0.0.1:8000/docs` after startup. FastAPI generates the OpenAPI document from the mounted routers and Pydantic models.
+### Database
 
-### Check the WebSocket manually
+| | SQLite | PostgreSQL |
+|---|---|---|
+| Use for | Local development, a single small instance | Production, multiple workers |
+| URL | `sqlite+aiosqlite:///./null.db` | `postgresql+asyncpg://user:pass@host:5432/null` |
+| Notes | WAL mode, `busy_timeout=5000`, foreign keys forced on. Writes are serialised, so it will not scale across busy workers. Back up with `sqlite3 null.db ".backup out.db"`. | A `postgres://…` URL from a host must be rewritten to `postgresql+asyncpg://…`. Back up with `pg_dump`. |
 
-`test/check.py` contains a small WebSocket connectivity probe. Replace its token and run it against a running local server:
+Run `alembic upgrade head` as a **deploy step before** starting the new version.
+
+### Redis
+
+- Enable persistence (AOF) and set a password; do not expose it publicly.
+- **Do not use an `allkeys-*` eviction policy.** It can evict presence, stream and session keys. Prefer `noeviction` with memory monitoring.
+- Redis is not your backup; SQL is the durable store.
+
+### Reverse proxy
+
+- Terminate TLS. Forward the WebSocket `Upgrade`/`Connection` headers.
+- Allow long-lived responses: raise read timeouts for SSE and WebSockets, and disable response buffering for `text/event-stream` (the app already sends `X-Accel-Buffering: no`).
+- **Overwrite `X-Forwarded-For`** at the proxy. The app trusts its first value for rate limiting.
+
+### Production checklist
+
+- [ ] All secrets generated fresh; `.env` not in version control
+- [ ] `SERVER_ID` unique; `SERVER_PUBLIC_URL` set if federating
+- [ ] `DATABASE_URL` points at PostgreSQL and migrations are applied
+- [ ] CORS origins restricted ([gaps](#19-security-notes-and-known-gaps))
+- [ ] `/docs` and `/redoc` disabled or protected
+- [ ] Redis password, persistence and eviction policy set
+- [ ] Proxy timeouts, buffering and `X-Forwarded-For` handled
+- [ ] Private-server invite validation implemented, if using `SERVER_TYPE=private`
+- [ ] Tests run against PostgreSQL
+
+---
+
+## 18. Development and testing
 
 ```bash
-python test/check.py
+uvicorn app.main:app --reload      # reload restarts background tasks; development only
+pip install pytest
+pytest tests/ -q
 ```
 
-### Make changes safely
+Currently automated: `tests/test_media_token.py` (round trip, tampering, wrong action, expiry, wrong
+key, garbage input).
 
-When changing a route:
+**Highest-value tests to add**
 
-1. Check the route's authentication dependency.
-2. Check the matching rate-limit rule.
-3. Check the Pydantic input/output model.
-4. Check Redis key ownership and TTL behavior.
-5. Check both REST and WebSocket paths if the behavior is message-related.
-6. Exercise the route through `/docs` or a focused client script.
+| Area | Cases |
+|---|---|
+| Inbox | Two recipients share one body; ack by one keeps it, ack by both removes it; duplicate `messageId` adds no rows; one user cannot ack another's |
+| Updates | Newest-first order; annotate twice keeps counters; one view per user; comment extends expiry; reply to a comment on another post is rejected |
+| Cascade | Expired update removes its comments and views; expired body removes inbox rows |
+| Peers | Merge never deletes; concurrent refresh survives an insert race; cache clears on refresh |
+| Federation | Stale timestamp, replayed nonce, bad signature, unknown sender all rejected |
+| Auth | Challenge works once; wrong token types rejected by each dependency |
 
-There is currently no comprehensive automated test suite in this repository. Manual checks and the bot harness are useful, but they do not replace route-level, storage-level, and federation security tests.
+Run the whole suite against **both** SQLite and PostgreSQL by changing only `DATABASE_URL`
+(a CI service container works well; nothing needs installing locally).
 
-## Troubleshooting
+**Changing a route — checklist**
 
-### The application exits during startup
+1. Which auth dependency guards it, and is the token type right?
+2. Is there a matching rule in `app/rules.py` with the **exact** path?
+3. Do the Pydantic models bound every string, list and number?
+4. Does every read filter `expires_at > now`?
+5. Does a store function stay inside the portability rules (§4.4)?
+6. If it is message-related, do both REST and WebSocket paths still behave the same?
 
-Check Redis first. The startup hook calls `PING` and raises if `REDIS_URL` is unreachable. Then check that required authentication or federation key material exists either in environment variables or in the expected PEM files.
+`scripts/` holds the bot/load harness (`auto_bot.py`) and key generators; see `scripts/README.md`.
+Bot output files can contain tokens, keys and message content. Treat them as secrets.
 
-### `GET /api/messages` returns an empty list
+---
 
-Confirm all of the following:
+## 19. Security notes and known gaps
 
-- the access token subject is the intended recipient;
-- the sender targeted the correct `userId` and `serverId`;
-- the message was not already acknowledged;
-- the seven-day message key has not expired;
-- the destination server was present in the federation peer cache;
-- the sender did not receive a forwarding error.
+These are properties of the code today, listed so they are fixed deliberately rather than discovered.
 
-### A WebSocket is rejected
+| # | Gap | Impact | Direction |
+|---|---|---|---|
+| 1 | **Rate limiter runs before auth**, so limits are keyed by IP+UA, never by user | Users behind one NAT share a budget; a single user rotating UAs/IPs gets more | Apply user-keyed limits as a route dependency, or decode the token in the middleware |
+| 2 | **`X-Forwarded-For` is trusted** unconditionally | Any client can spoof its IP and dodge IP limits | Trust it only from known proxies |
+| 3 | **`rules.py` keys do not match the real auth routes.** Rules exist for `/api/server-entry`, `/api/auth/challenge`, `/api/auth/verify`; the routes are `/api/auth/server-entry` and `/api/auth/server-challenge`. Many other rules (sign-in, create-user, account, connections, …) name routes that are not mounted | The two sign-in routes get no middleware limit (server-entry still has its in-route limiter) | Correct the keys; delete stale rules |
+| 4 | **Private-server mode is not enforced.** `SERVER_TYPE=private` only checks that `invite_pin` is present, not that it is valid | Anyone can join a "private" server with any string | Implement the pin check against stored invitations |
+| 5 | **CORS** allows every origin, with credentials | Over-broad for a browser-facing API | Restrict `allow_origins` |
+| 6 | **`receive_media` has no ownership check** and signs the client-supplied `size` | Any signed-in user holding a `file_id` can get a download URL | Track media in a table (owner, allowed recipients) |
+| 7 | **Likes, follows, dislikes are not deduplicated** | Counters can be inflated by repeating the call | Add a per-user interaction table |
+| 8 | **Access tokens outlive logout** (24 h); revocation is checked only at refresh | A stolen access token works until it expires | Shorten access lifetime or check the block-list |
+| 9 | **Annotator credentials use plain `!=`** (not constant-time) | Minor timing side channel | Use `hmac.compare_digest` |
+| 10 | **Unannotated posts are lost from the queue if Redis loses it** | They never appear in feeds | A periodic re-queue of unannotated rows |
+| 11 | **Media router is not mounted** in `routers.py` | `/api/send-media` and `/api/receive_media` do not exist | `api_router.include_router(media_router)` |
+| 12 | **Legacy modules remain** (`routes/servers.py`, `models/server.py`, `models/user.py`, stale rules) from features no longer in this service | Dead code and confusion | Remove, and drop the `servers` import from `routers.py` |
+| 13 | **`/updates/ack` scans the whole queue** (`XRANGE`) | O(queue length) per ack | Track the stream id per update |
+| 14 | **The health route checks nothing** | A broken Redis/DB still reports healthy | Add a readiness route |
 
-Check that the token is an access token, not a refresh or annotator token. Confirm the token is supplied in the `Authorization` header or `token` query parameter. A user may have only one active socket, and admission protection may reject a rapid reconnect storm.
+**Secrets hygiene.** Real secrets in a shared or committed `.env` must be rotated. Keep private
+keys out of source control and out of logs. Prefer environment variables or a secret manager in
+production.
 
-### Federated messages do not arrive
+---
 
-Check the cached peer record, destination URL, public-key encoding, clock skew, nonce state, and the sender's federation private key. A stale timestamp, previously used nonce, unknown peer, or invalid signature causes the envelope to be rejected.
+## 20. Troubleshooting
 
-### SSE disconnects unexpectedly
+| Symptom | Likely cause and fix |
+|---|---|
+| Startup fails with a Redis error | Redis unreachable. Check `REDIS_URL`. |
+| Startup fails with `no such table` / relation does not exist | Migrations not applied. `alembic upgrade head`. |
+| `database is locked` (SQLite) | Heavy concurrent writes. Move to PostgreSQL, or use one worker. |
+| Token routes return 500 "JWS secret is not configured" | `JWE_SECRET` is empty. |
+| Sign-in returns 403 "Invalid passport" | Wrong or missing `NULL_SERVICE_PUBLIC_KEY`, expired passport, or `userId` ≠ passport `sub`. |
+| Sign-in returns 401 "Invalid or expired challenge" | Challenge older than 60 s, or already used. Start again at step 1. |
+| Admin login always 401 | `ADMIN_USERNAME`/`ADMIN_PASSWORD` unset in the environment. |
+| WebSocket handshake refused (403) | Admission limit, or missing/invalid/wrong-type token. Use an **access** token. |
+| WebSocket closes with 1009 | The user already has a live socket (or a stale lease; wait ≤ 20 s). |
+| WebSocket closes with 1013 | Global cap reached; raise `WEBSOCKET_MAX_CONNECTIONS`. |
+| `GET /api/messages` is empty | Already acknowledged, expired (7 days), wrong token subject, or sender targeted another `serverId`/user. |
+| Federated messages never arrive | Check the sender's peer row, `serverUrl`, public-key encoding, clock skew, a reused nonce, and that the sender signs with the key the directory publishes. |
+| Peer lookups fail right after adding a peer | Up to 60 s per-worker cache; wait, or restart. |
+| SSE disconnects | Proxy read timeout or response buffering. |
+| Media routes 500 "signing key is not configured/invalid" | `UPLOAD_PRIVATE_KEY` missing, or not 64 hex / base64 of 32 bytes. |
+| Media routes 404 | The media router is not mounted ([gap 11](#19-security-notes-and-known-gaps)). |
+| Feed is empty | Posts are invisible until annotated. Is the annotator connected and acknowledging? |
+| A client sees the same post/message twice | Expected. Dedupe on `messageId` / `update_id`. |
 
-Check the reverse proxy's read timeout and buffering settings. The endpoint emits keepalive comments, but the proxy must allow long-lived responses and disable response buffering for `text/event-stream`.
+---
 
-### Rate limits appear too aggressive
-
-Inspect the matching path in `app/rules.py`. Authenticated requests are keyed by user ID; unauthenticated requests use IP and a user-agent digest. Multiple application instances share counters through Redis.
-
-## Known implementation boundaries
-
-These are current properties of the repository, not promises of a finished production platform:
-
-- The global CORS policy is permissive.
-- Development OTP delivery prints the OTP instead of sending it.
-- The root health endpoint does not perform a full dependency health check.
-- Message acknowledgment is batch-oriented; there is no dynamic single-message delete route yet.
-- Acknowledging a message removes its indexed buffer copy, not every historical Redis Stream entry.
-- Some older script documentation refers to SSE paths that differ from the current route names; verify routes against FastAPI `/docs` and the route modules before integrating a client.
-- The visible test coverage is small and includes a manual WebSocket check rather than a full automated suite.
-- Local key files and bot data can contain high-value secrets and should not be committed or shared.
-
-## License and contribution notes
-
-No license or contribution policy is declared in the current repository. Add the intended license, supported deployment targets, and contribution checks before distributing the project outside its current development environment.
+*No license is declared in this repository. Add one before distributing the project.*
