@@ -20,7 +20,7 @@ from app.utility.peers import (
     stop_all,
 )
 from app.routers import api_router
-from app.database.db import check_db, get_db, close_db
+from app.database.db import check_db, get_db, close_db, init_db
 from app.database.sweeper import stop_sweeper, start_sweeper
 
 
@@ -341,6 +341,7 @@ def create_app() -> FastAPI:
         app.state.redis = get_redis_client()
         logger.info("Startup: Redis initialized and stored on app.state.redis")
         # startup, after init_redis
+        await init_db()
         await check_db()
         await start_sweeper()
         # Federation: pull the directory once so routing works for the very

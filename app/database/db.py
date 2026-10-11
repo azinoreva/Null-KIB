@@ -1,6 +1,7 @@
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.database.models import Base
 from app.utility.config import settings
 
 engine = create_async_engine(settings.database_url, pool_pre_ping=True)
@@ -23,6 +24,12 @@ async def get_db():
     """FastAPI dependency. One session per request; callers commit explicitly."""
     async with SessionLocal() as session:
         yield session
+
+
+async def init_db() -> None:
+    """Ensure the SQL schema exists for the active database backend."""
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
 
 
 async def check_db() -> None:
