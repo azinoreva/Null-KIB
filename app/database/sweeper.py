@@ -11,8 +11,8 @@ from typing import Optional
 
 from sqlalchemy import delete
 
-from app.db.engine import SessionLocal
-from app.db.models import MessageBody, Update
+from app.database.db import SessionLocal
+from app.database.models import MessageBody, Update
 from app.log import logger
 
 SWEEP_INTERVAL_SECONDS = 60
