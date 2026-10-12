@@ -39,6 +39,7 @@ expiration = int(os.getenv("UPDATE_EXPIRATION", str(60 * 60 * 24 * 7)))
 # Only the annotator queue is still in Redis.
 ANNOTATOR_STREAM_KEY = "updates:annotator"
 ANNOTATOR_GROUP = "annotators"
+annotations = bool(os.getenv("ANNOTATIONS", False))
 
 
 def _live(now: int):

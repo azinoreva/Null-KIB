@@ -891,7 +891,7 @@ class AutoBot:
         while True:
             try:
                 await self.poll_inboxes()
-            except httpx.HTTPError as exc:
+            except Exception as exc:
                 print(f"[inbox] error: {exc}")
             await asyncio.sleep(interval)
 
@@ -935,7 +935,7 @@ class AutoBot:
         while True:
             try:
                 await self.share_contact(target_user=target_user)
-            except httpx.HTTPError as exc:
+            except Exception as exc:
                 print(f"[contact] error: {exc}")
             await asyncio.sleep(interval)
 
@@ -1434,7 +1434,7 @@ class AutoBot:
             try:
                 await self._process_inbound()
                 await self._process_inbox()
-            except httpx.HTTPError as exc:
+            except Exception as exc:
                 print(f"[chat] error: {exc}")
             await asyncio.sleep(chat_interval)
 
@@ -1502,7 +1502,7 @@ class AutoBot:
             try:
                 await self.post_update()
                 await self._engage_updates()
-            except httpx.HTTPError as exc:
+            except Exception as exc:
                 print(f"[updates] error: {exc}")
             await asyncio.sleep(interval)
 
@@ -1583,6 +1583,18 @@ class Coordinator:
             return parse_bypass_secret(secret)
         return None
 
+    async def _supervise_process(self, name: str, process) -> None:
+        """Keep one bot activity isolated when an unexpected error escapes."""
+        while True:
+            try:
+                await process()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[{name}] failed ({exc}); moving to the next cycle...")
+                await asyncio.sleep(1)
+
     async def run(self) -> None:
         async with httpx.AsyncClient(timeout=30) as http:
             recipients = [r.strip() for r in self.args.recipients.split(",") if r.strip()] \
@@ -1591,23 +1603,57 @@ class Coordinator:
             bots = []
             tasks = []
             for index in range(self.args.bots):
-                bot = await self._create_bot(http, index=index)
+                try:
+                    bot = await self._create_bot(http, index=index)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"[bot {index}] setup failed ({exc}); "
+                          "moving to the next bot")
+                    continue
                 bots.append(bot)
                 if index < self.args.bots - 1:
                     await asyncio.sleep(2.5)
 
+            if not bots:
+                print("[main] no bots started; retrying bot setup in 5s")
+                await asyncio.sleep(5)
+                return
+
             for bot in bots:
                 bot.peer_ids = {other.user_id for other in bots if other is not bot}
-                tasks.append(asyncio.create_task(bot.message_socket_loop()))
-                tasks.append(asyncio.create_task(bot.chat_loop(self.args.chat_interval)))
-                tasks.append(asyncio.create_task(bot.updates_loop(self.args.updates_interval)))
+                tasks.append(asyncio.create_task(self._supervise_process(
+                    f"bot {bot.user_id} websocket",
+                    bot.message_socket_loop,
+                )))
+                tasks.append(asyncio.create_task(self._supervise_process(
+                    f"bot {bot.user_id} chat",
+                    lambda bot=bot: bot.chat_loop(self.args.chat_interval),
+                )))
+                tasks.append(asyncio.create_task(self._supervise_process(
+                    f"bot {bot.user_id} updates",
+                    lambda bot=bot: bot.updates_loop(self.args.updates_interval),
+                )))
                 tasks.append(asyncio.create_task(
-                    bot.contact_loop(self.args.contact_interval, self.args.target_user)
+                    self._supervise_process(
+                        f"bot {bot.user_id} contacts",
+                        lambda bot=bot: bot.contact_loop(
+                            self.args.contact_interval, self.args.target_user
+                        ),
+                    )
                 ))
                 tasks.append(asyncio.create_task(
-                    bot.inbox_loop(self.args.inbox_interval)
+                    self._supervise_process(
+                        f"bot {bot.user_id} inbox",
+                        lambda bot=bot: bot.inbox_loop(self.args.inbox_interval),
+                    )
                 ))
-                tasks.append(asyncio.create_task(self._ping_loop(bot, recipients)))
+                tasks.append(asyncio.create_task(
+                    self._supervise_process(
+                        f"bot {bot.user_id} ping",
+                        lambda bot=bot: self._ping_loop(bot, recipients),
+                    )
+                ))
 
             main_id = self.args.target_user
             main_pk = self.args.target_public_key
@@ -1630,7 +1676,12 @@ class Coordinator:
                     # --target-dh-public-key), derives the symmetric key the
                     # moment both drops land, then chats with them forever.
                     tasks.append(asyncio.create_task(
-                        bot.main_connect_loop(main_id, self.args.main_connect_interval)
+                        self._supervise_process(
+                            f"bot {bot.user_id} main connection",
+                            lambda bot=bot: bot.main_connect_loop(
+                                main_id, self.args.main_connect_interval
+                            ),
+                        )
                     ))
                     # Push our card straight away; the dh drop follows as
                     # soon as the priority user's X25519 key is known.
@@ -1749,7 +1800,7 @@ class Coordinator:
         while True:
             try:
                 await bot.random_ping(recipients)
-            except httpx.HTTPError as exc:
+            except Exception as exc:
                 print(f"[ping] error: {exc}")
             await asyncio.sleep(self.args.chat_interval * 2)
 
@@ -1816,6 +1867,19 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+async def run_forever(args: argparse.Namespace) -> None:
+    """Keep the bot process alive when a server or startup request fails."""
+    while True:
+        try:
+            await Coordinator(args).run()
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[main] server/runtime error: {exc}; retrying in 5s...")
+            await asyncio.sleep(5)
+
+
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     args = parse_args()
@@ -1824,6 +1888,6 @@ if __name__ == "__main__":
     REDIS_URL = args.redis_url
 
     try:
-        asyncio.run(Coordinator(args).run())
+        asyncio.run(run_forever(args))
     except KeyboardInterrupt:
         print("\n[main] stopping")
