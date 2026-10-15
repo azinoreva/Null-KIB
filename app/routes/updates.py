@@ -8,13 +8,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, insert, select
 from sqlalchemy import update as sql_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.db import SessionLocal, get_db
 from app.database.models import Comment as CommentRow
+from app.database.models import ReportPost as ReportPostRow
 from app.database.models import Update, UpdateView
 from app.models.updates import (
     AcknowledgeUpdate,
@@ -27,6 +28,7 @@ from app.models.updates import (
     UpdateProgress,
     UpdatesResponse,
     updatesModel,
+    ReportPost
 )
 from app.utility._redis import get_redis_client
 from app.utility.auth import require_annotator_auth, require_jwe_auth
@@ -487,3 +489,40 @@ async def mark_update_read(
         await db.commit()
 
     return {"update_id": mark.update_id, "recorded": True}
+
+
+@router.post("/report-post")
+async def report_post(
+    Post: ReportPost,
+    user: dict = Depends(require_jwe_auth),
+    db: AsyncSession = Depends(get_db)   
+):
+    user_id = user["sub"]
+    exists = await db.execute(
+        select(Update.seq).where(
+            Update.update_id == Post.update_id,
+            _live(int(time.time())),
+        )
+    )
+    if exists.first() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Update not found or expired",
+        )
+
+    # Reports are stored independently in reported_posts. Its composite key
+    # makes reporting the same update more than once idempotent per user.
+    try:
+        await db.execute(
+            insert(ReportPostRow).values(
+                update_id=Post.update_id,
+                reporter=user_id,
+                category=Post.category.value,
+                report=Post.report,
+            )
+        )
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+
+    return {"update_id": Post.update_id, "reported": True}

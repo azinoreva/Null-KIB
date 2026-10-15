@@ -127,3 +127,16 @@ class UpdateView(Base):
         ForeignKey("updates.update_id", ondelete="CASCADE"), primary_key=True
     )
     user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+
+
+class ReportPost(Base):
+    """Report post so that the admin can see reported posts"""
+
+    __tablename__ = "reported_posts"
+
+    update_id: Mapped[str] = mapped_column(
+        ForeignKey("updates.update_id", ondelete="CASCADE"), primary_key=True
+    )
+    reporter: Mapped[str] = mapped_column(String(40), primary_key=True)
+    category: Mapped[str] = mapped_column(String(100))
+    report: Mapped[str | None] = mapped_column(String(100), nullable=True)

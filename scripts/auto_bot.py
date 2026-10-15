@@ -615,7 +615,10 @@ class AutoBot:
             "nickname": random.choice(NICKNAMES),
             "title": random.choice(CONTACT_TITLES),
             "bio": random.choice(CONTACT_BIOS),
-            "public_key": self.public_key,
+            # The app treats `public_key` as the X25519 seal key (it has no
+            # dh_public_key field at all), so advertise X25519 here — otherwise
+            # the app seals DH drops to the Ed25519 key and cannot be opened.
+            "public_key": self.crypto.dh_public_key_b64,
             "dh_public_key": self.crypto.dh_public_key_b64,
             "servers": [{"server_id": self.own_server_id}],
         }
@@ -649,21 +652,30 @@ class AutoBot:
         return body
 
     def peer_dh_public_key(self, peer_user_id: str) -> str | None:
-        """The peer's X25519 key, from their saved card (or the --target hint)."""
+        """The peer's X25519 key, from their saved card (or the --target hint).
+
+        Falls back to `public_key` because Null-App publishes its X25519 key
+        in the card's `public_key` field (it has no dh_public_key)."""
         if peer_user_id == self.target_user and self.target_dh_public_key:
             return self.target_dh_public_key
         contact = self.crypto.contacts.get(peer_user_id) or {}
-        return contact.get("dh_public_key") or None
+        return contact.get("dh_public_key") or contact.get("public_key") or None
 
     async def ensure_dh_conversation(self, recipient_id: str,
-                                     expires_in: int = 3600) -> dict | None:
+                                     expires_in: int = 3600,
+                                     force: bool = False) -> dict | None:
         """Make sure a pending dh-drop session exists toward [recipient_id].
 
-        Idempotent (app's ensureDhDropForContact: reuse the stored ephemeral
-        keypair, don't re-drop once drop_sent). Per conversation a fresh
-        ephemeral X25519 keypair is kept; it is the *ephemeral public* half
-        that gets sealed to the recipient's static X25519 key (from their
+        Mostly idempotent (app's ensureDhDropForContact: reuse the stored
+        ephemeral keypair, don't re-drop once drop_sent). Per conversation a
+        fresh ephemeral X25519 keypair is kept; it is the *ephemeral public*
+        half that gets sealed to the recipient's static X25519 key (from their
         card or the --target-hint) and /dh-dropped into their inbox.
+
+        `force=True` (or a drop older than the re-drop window) re-sends the
+        same ephemeral public key: /check_dh_drops clears the inbox in the
+        same atomic step, so a drop consumed before the recipient has our
+        contact on file is lost forever unless we drop it again.
 
         Skipped (returns None) when we have no X25519 key for the recipient —
         without theirs we could not seal a box they can actually open.
@@ -676,7 +688,9 @@ class AutoBot:
             print(f"[dh] no X25519 key on file for {recipient_id}, "
                   f"skipping dh drop")
             return None
-        if session.get("ephemeral_private_key") and session.get("drop_sent"):
+        if (not force and session.get("ephemeral_private_key")
+                and session.get("drop_sent")
+                and int(time.time()) - int(session.get("last_drop_ts", 0)) < 30):
             return None
 
         if not session.get("ephemeral_private_key"):
@@ -712,6 +726,7 @@ class AutoBot:
         self.logger.log_api("POST", DH_DROP, resp.status_code, body)
         resp.raise_for_status()
         session["drop_sent"] = True
+        session["last_drop_ts"] = int(time.time())
         self.crypto.set_session(recipient_id, session)
         self.logger.log_outbox({
             "kind": "dh_drop",
@@ -808,7 +823,9 @@ class AutoBot:
             return  # already established
 
         # We dropped first? Reuse. Otherwise create ours and drop it now.
-        await self.ensure_dh_conversation(sender)
+        # force=True so the peer gets a fresh drop it can still open even if it
+        # already consumed (and discarded) our earlier one from its inbox.
+        await self.ensure_dh_conversation(sender, force=True)
         session = self.crypto.get_session(conversation_id) or {}
         if not session.get("ephemeral_private_key"):
             return  # could not set up our side — nothing to derive with
@@ -1040,11 +1057,30 @@ class AutoBot:
             "title": card.get("title"),
             "bio": card.get("bio"),
             "public_key": card.get("public_key"),
-            "dh_public_key": card.get("dh_public_key"),
-            "server_id": card.get("server_id"),
+            # Null-App has no separate dh_public_key: its X25519 key IS
+            # public_key, so fall back to it for bot-to-bot peers too.
+            "dh_public_key": card.get("dh_public_key") or card.get("public_key"),
+            "server_id": self._card_server_id(card),
         })
         self.peer_ids.add(user_id)
         return user_id
+
+    @staticmethod
+    def _card_server_id(card: dict) -> str | None:
+        """The server id a card advertises: top-level `server_id`, else the
+        first entry of `servers` (Null-App/Null-service send it as
+        [{"server_id": ...}])."""
+        server_id = card.get("server_id")
+        if server_id:
+            return server_id
+        servers = card.get("servers")
+        if isinstance(servers, list):
+            for entry in servers:
+                if isinstance(entry, dict) and entry.get("server_id"):
+                    return entry["server_id"]
+                if isinstance(entry, str) and entry:
+                    return entry
+        return None
 
     async def fetch_and_save_contact(self, contact_key: str) -> str:
         card = await self.get_contact_card(contact_key)
@@ -1259,8 +1295,8 @@ class AutoBot:
 
     def _should_reply(self, sender: str) -> bool:
         """Reply to the priority user every time — when they answer, the
-        conversation keeps going. Other peers keep the casual 70% chance."""
-        return sender == self.target_user or random.random() < 0.7
+        conversation keeps going."""
+        return sender == self.target_user
 
     async def _maybe_reply_text(self, sender: str, conversation_id: str,
                                 text: str) -> None:
@@ -1483,17 +1519,10 @@ class AutoBot:
         # Bots ping the priority user, never themselves; the random peer
         # pool only remains as a fallback when no priority user is set.
         target = self.target_user
-        if target == self.user_id:
-            target = None
-        if not target:
-            candidates = set(recipients) | set(self.known_senders) | set(self.peer_ids)
-            candidates.discard(self.user_id)
-            if not candidates:
-                return
-            presence = await self.check_presence(list(candidates))
-            available = [c for c in candidates if presence.get(c)]
-            pool = available or list(candidates)
-            target = random.choice(pool)
+        
+        if not target or target == self.user_id:
+            return
+            
         text = random.choice(GREETINGS + QUESTIONS)
         await self.send_message(target, text)
 
@@ -1621,7 +1650,9 @@ class Coordinator:
                 return
 
             for bot in bots:
-                bot.peer_ids = {other.user_id for other in bots if other is not bot}
+                # Bots never talk to each other. The priority user is the only
+                # peer wired up (see the main_id block below).
+                bot.peer_ids = set()
                 tasks.append(asyncio.create_task(self._supervise_process(
                     f"bot {bot.user_id} websocket",
                     bot.message_socket_loop,
@@ -1691,36 +1722,6 @@ class Coordinator:
                         print(f"[main] initial push to {main_id} failed: {exc}")
 
             await asyncio.sleep(3)  # let the sockets and drops settle
-
-            if self.args.handshake and len(bots) >= 3:
-                print("[handshake] exchanging cards + establishing dh-drop "
-                      "sessions between bot 1..N pairs")
-                handshake_tasks = []
-                for i in range(1, len(bots) - 1, 2):
-                    initiator = bots[i]
-                    responder = bots[i + 1]
-                    try:
-                        initiator_key = await initiator.share_card_get_key()
-                        responder_key = await responder.share_card_get_key()
-                        await initiator.fetch_and_save_contact(responder_key)
-                        await responder.fetch_and_save_contact(initiator_key)
-                        handshake_tasks.append(asyncio.create_task(
-                            initiator.establish_with_peer(responder.user_id)
-                        ))
-                        handshake_tasks.append(asyncio.create_task(
-                            responder.establish_with_peer(initiator.user_id)
-                        ))
-                    except Exception as exc:
-                        print(f"[handshake] pair setup failed: {exc}")
-                if handshake_tasks:
-                    await asyncio.gather(*handshake_tasks,
-                                         return_exceptions=True)
-                for bot in bots:
-                    established = [c for c, s in bot.crypto.sessions.items()
-                                   if s.get("status") == 2]
-                    if established:
-                        print(f"[handshake] {bot.user_id} established: "
-                              f"{established}")
 
             print("=" * 60)
             for bot in bots:
@@ -1836,8 +1837,8 @@ def parse_args() -> argparse.Namespace:
                              "but the dh drop is skipped")
     parser.add_argument("--main-connect-interval", type=int, default=60,
                         help="seconds between main-account E2E connect/ping attempts")
-    parser.add_argument("--bots", type=int, default=10,
-                        help="how many accounts to spawn (default: 10)")
+    parser.add_argument("--bots", type=int, default=1,
+                        help="how many accounts to spawn (default: 1)")
     parser.add_argument("--data-dir", default="data", help="where to save incoming data")
     parser.add_argument("--chat-interval", type=int, default=10,
                         help="seconds between chat actions")

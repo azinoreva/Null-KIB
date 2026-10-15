@@ -3,6 +3,9 @@
 .env.local
 .env.*.local
 *.txt
+*.json
+*.jsonl
+
 
 # Python
 __pycache__/
@@ -69,6 +72,7 @@ dump.rdb
 *.tmp
 *.temp
 .cache/
+
 
 # OS
 Thumbs.db

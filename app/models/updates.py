@@ -230,3 +230,19 @@ class CommentResponse(BaseModel):
 class AllComments(BaseModel):
     update_id: str
     comments: List[CommentResponse]
+
+
+class ReportFlags(str, Enum):
+    SEXUAL = "sexual"              # abuse, content, harassment, csam
+    HATE = "hate"                  # misogyny, racism, homophobia, etc.
+    VIOLENCE = "violence"          # threats, incitement, terrorism
+    HARASSMENT = "harassment"      # bullying, doxxing, stalking
+    SELF_HARM = "self harm"        # suicide, eating disorders, dangerous acts
+    MISINFORMATION = "misinformation"  # disinformation, fraud, scams, impersonation
+    ILLEGAL = "illegal"            # drugs, weapons, trafficking, extremism
+    SPAM = "spam"                  # privacy, copyright, platform abuse
+
+class ReportPost(BaseModel):
+    update_id: str = Field(..., max_length=40)
+    category: ReportFlags
+    report:Optional[str] = Field(None, max_length = 100)
