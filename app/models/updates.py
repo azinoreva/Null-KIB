@@ -2,6 +2,11 @@ from pydantic import BaseModel, Field
 from typing import Optional, List, Annotated, Literal
 from enum import Enum
 
+"""
+Important info here: The annotation engine is simply categorising videos and images. 
+The text NLP checker simply checks for posts that have been reported. The server does not delete unless it has been reported and the annotator agrees.
+"""
+
 class Categories(str, Enum):
     # News & Current Affairs
     politics = "politics"
@@ -101,46 +106,101 @@ class Categories(str, Enum):
     history = "history"
 
 
+
+class FlagsEnum(str, Enum):
+    # Sexual content
+    SEXUAL_ABUSE = 'sexual abuse or exploitation'
+    RAPE = 'non-consensual sexual content'
+    SEXUAL_HARASSMENT = 'sexual harassment'
+    PORNOGRAPHY = 'explicit pornography'
+    SEXTORTION = 'sextortion / intimate image abuse'
+
+    # Hate
+    HATE_RACISM = 'racism and racial slurs'
+    HATE_MISOGYNY = 'misogyny and sexism'
+    HATE_HOMOPHOBIA_TRANSPHOBIA = 'homophobia and transphobia'
+    HATE_ANTISEMITISM_ISLAMOPHOBIA = 'antisemitism and Islamophobia'
+    HATE_XENOPHOBIA = 'xenophobia and anti-immigrant hate'
+    HATE_ABLEISM = 'ableism'
+    HATE_SPEECH = 'hate speech and dehumanizing rhetoric'
+    HATE_SUPREMACIST = 'white supremacist / supremacist ideology'
+    HATE_CASTE = 'caste-based discrimination'
+
+    # Violence
+    VIOLENCE_GORE = 'graphic violence and gore'
+    VIOLENCE_THREATS = 'threats of violence'
+    VIOLENCE_INCITEMENT = 'incitement to violence'
+    VIOLENCE_TERRORISM = 'terrorism and extremist propaganda'
+    VIOLENCE_MASS_GLORIFICATION = 'glorification of mass violence'
+    VIOLENCE_ANIMAL_CRUELTY = 'animal cruelty'
+    VIOLENCE_TARGETED_THREATS = 'violent threats against individuals or groups'
+    VIOLENCE_EXECUTION_FOOTAGE = 'footage of executions or beheadings'
+
+    # Harassment
+    HARASSMENT_BULLYING = 'bullying and cyberbullying'
+    HARASSMENT_DOXXING = 'doxxing (publishing private information)'
+    HARASSMENT_STALKING = 'stalking and unwanted contact'
+    HARASSMENT_COORDINATED = 'coordinated harassment campaigns'
+    HARASSMENT_PILE_ON = 'targeted abuse and pile-ons'
+    HARASSMENT_REVENGE_PORN = 'revenge porn / non-consensual sharing'
+    HARASSMENT_INTIMIDATION = 'threats and intimidation'
+    HARASSMENT_IMPERSONATION = 'impersonation used to harass'
+
+    # Self-harm
+    SELF_HARM_SUICIDE = 'suicide content and methods'
+    SELF_HARM_INJURY = 'self-injury imagery and instructions'
+    SELF_HARM_EATING_DISORDER = 'eating disorder promotion (pro-ana/pro-mia)'
+    SELF_HARM_DANGEROUS_CHALLENGES = 'dangerous challenges and risky acts'
+    SELF_HARM_GLORIFICATION = 'glorification of self-harm'
+    SELF_HARM_INSTRUCTIONS = 'instructions for self-harm'
+
+    # Misinformation
+    MISINFO_DISINFORMATION = 'disinformation and fake news'
+    MISINFO_HEALTH = 'health misinformation (e.g., anti-vaccine falsehoods)'
+    MISINFO_ELECTION = 'election misinformation'
+    MISINFO_FRAUD_SCAMS = 'fraud and scams (phishing, financial scams)'
+    MISINFO_IMPERSONATION = 'impersonation and fake accounts'
+    MISINFO_CONSPIRACY = 'conspiracy theories causing harm'
+    MISINFO_DEEPFAKES = 'manipulated media / deepfakes'
+    MISINFO_FALSE_CRISIS = 'false crisis information'
+
+    # Illegal
+    ILLEGAL_DRUGS = 'drug sales and drug manufacturing instructions'
+    ILLEGAL_WEAPONS = 'illegal weapons sales and trafficking'
+    ILLEGAL_HUMAN_TRAFFICKING = 'human trafficking'
+    ILLEGAL_EXTREMIST_RECRUITMENT = 'extremist recruitment'
+    ILLEGAL_STOLEN_GOODS = 'stolen goods and fraud'
+    ILLEGAL_WILDLIFE = 'wildlife trafficking'
+    ILLEGAL_COUNTERFEIT = 'counterfeit goods'
+    ILLEGAL_GAMBLING = 'illegal gambling operations'
+    ILLEGAL_HACKING = 'hacking/cracking instructions for wrongdoing'
+
+
 class Annotations(BaseModel):
     category: Categories
     score: float
     
-
-class Subcategory(BaseModel):
-    name: str
-    intensity_percent: int = Field(ge=0, le=100)
-
-
+class ContentContext(str, Enum):
+    ENDORSED = "endorsed"
+    QUOTED = "quoted"
+    CONDEMNED = "condemned"
+    EDUCATIONAL = "educational"
+    FICTIONAL = "fictional"
+    DESCRIPTIVE = "descriptive",
+    UNCLEAR= "unclear"
+    
 class Flag(BaseModel):
-    name: str
+    name: FlagsEnum
     intensity_percent: int = Field(ge=0, le=100)
-    severity_percent: int = Field(ge=0, le=100)
-    subcategories: List[Subcategory]
-
-
-class ContentContext(BaseModel):
-    stance: Literal[
-        "endorsed",
-        "quoted",
-        "condemned",
-        "educational",
-        "fictional",
-        "descriptive",
-        "unclear"
-    ]
-
-
-class ContentSafetyAnnotation(BaseModel):
-    schema_version: Literal["1.0"]
-    flags: List[Flag]
     context: ContentContext
+
+
 
 class SentAnnotations(BaseModel):
     update_id: str
     user_id:str
-    category: Categories # the chosen category that should be swapped to
     annotations: List[Annotations] 
-    safety: ContentSafetyAnnotation
+    safety: List[Flag]
 
 
 class AcknowledgeUpdate(BaseModel):

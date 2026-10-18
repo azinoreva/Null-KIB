@@ -53,8 +53,9 @@ rules = {
     "/api/forgot_password":                                 "3-1_5-5_10-30",
     "/api/get-details":                                     "10-1_20-5",
     "/api/refresh":                                         "10-1_30-5_50-15",
-    # Passport verification: signed user_id, no shared secret.
-    "/api/server-entry":                                    "10-1_20-5_30-15",
+    # Server-entry passport checks run before identity is trusted. Keep a generous
+    # per-IP budget so shared networks retain room for legitimate sign-ins.
+    "/api/auth/server-entry":                            "300-1_3000-5_10000-30",
     # Plaintext `==` against env credentials, with no lockout of its own.
     "/api/admin/admin_login":                               "5-1_10-5_20-15",
     "/api/annotator_login":                                 "5-1_10-5_20-15",

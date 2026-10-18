@@ -281,6 +281,7 @@ async def add_annotations(
 
 # ---------------------------------------------------------------------------
 # Feed
+# Edit this later such that the selection is all that does not have media that even if annotated it should let all but media posts that are not annotated
 # ---------------------------------------------------------------------------
 
 @router.post("/get_updates")

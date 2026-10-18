@@ -144,6 +144,14 @@ class RateLimitMiddleware:
                 await response(scope, receive, send)
                 return
 
+        if path == "/api/auth/server-entry":
+            try:
+                await asyncio.wait_for(self.app(scope, receive, send), timeout=10)
+            except asyncio.TimeoutError:
+                response = JSONResponse({"detail": "Request timed out"}, status_code=504)
+                await response(scope, receive, send)
+            return
+
         await self.app(scope, receive, send)
 
 

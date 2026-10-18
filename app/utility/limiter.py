@@ -68,7 +68,12 @@ class Limiter:
 
     async def hit(self, rule: str, request, endpoint: str):
         rules = self.parse_rule(rule)
-        identifier = self.get_identifier(request)
+        if endpoint == "/api/auth/server-entry":
+            # One budget per source IP for pre-auth passport checks; User-Agent
+            # is caller-controlled and must not let clients multiply the limit.
+            identifier = f"ip:{get_client_ip(request)}"
+        else:
+            identifier = self.get_identifier(request)
 
         base = f"rl:{endpoint}:{identifier}"
 
