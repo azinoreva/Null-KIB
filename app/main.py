@@ -22,6 +22,7 @@ from app.utility.peers import (
 from app.routers import api_router
 from app.database.db import check_db, get_db, close_db, init_db
 from app.database.sweeper import stop_sweeper, start_sweeper
+from app.routes.media import start_media_worker, stop_media_worker
 
 
 class CustomTimeoutException(Exception):
@@ -352,6 +353,7 @@ def create_app() -> FastAPI:
         await init_db()
         await check_db()
         await start_sweeper()
+        await start_media_worker()
         # Federation: pull the directory once so routing works for the very
         # first message, then keep it warm on the daily loop.
         await start_directory_refresh_loop(app.state.redis)
@@ -363,6 +365,7 @@ def create_app() -> FastAPI:
     async def shutdown_event():
         await stop_all()
         # shutdown, before close_redis
+        await stop_media_worker()
         await stop_sweeper()
         await close_db()
         await close_redis()

@@ -1,10 +1,10 @@
 """
 Portable schema: no dialect imports, integer epoch timestamps, String(36) ids.
-Tables are created by Alembic only, never by create_all.
+Tables are created at startup by init_db's create_all.
 
 Expiry model: only `updates` and `message_bodies` carry `expires_at`. Their
-children (comments, update_views, inbox) are removed by ON DELETE CASCADE, so
-the sweeper needs two DELETE statements in total.
+children (comments, update_views, update_categories, inbox) are removed by
+ON DELETE CASCADE, so the sweeper needs two DELETE statements in total.
 """
 from sqlalchemy import (
     JSON,
@@ -81,7 +81,6 @@ class Update(Base):
     nickname: Mapped[str] = mapped_column(String(15))
     text: Mapped[str] = mapped_column(Text)
     media: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    category: Mapped[str] = mapped_column(String(32), nullable=True)
     hashtag: Mapped[str] = mapped_column(String(100), nullable=True)
     annotated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     annotations: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
@@ -97,10 +96,27 @@ class Update(Base):
 
     __table_args__ = (
         Index("ix_upd_feed", "annotated", "seq"),
-        Index("ix_upd_cat", "annotated", "category", "seq"),
         Index("ix_upd_tag", "annotated", "hashtag", "seq"),
         Index("ix_upd_user", "user_id", "seq"),
     )
+
+
+class UpdateCategory(Base):
+    """Every category a post was tagged with, one row per tag.
+
+    A post can belong to several categories; the feed matches the user's
+    interests with an EXISTS probe here instead of equality on a single
+    column, so a post's second or third tag is never invisible to the filter.
+    """
+
+    __tablename__ = "update_categories"
+
+    update_id: Mapped[str] = mapped_column(
+        ForeignKey("updates.update_id", ondelete="CASCADE"), primary_key=True
+    )
+    category: Mapped[str] = mapped_column(String(32), primary_key=True)
+
+    __table_args__ = (Index("ix_updcats_cat", "category"),)
 
 
 class Comment(Base):

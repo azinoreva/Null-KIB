@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.db import SessionLocal, get_db
 from app.database.models import Comment as CommentRow
 from app.database.models import ReportPost as ReportPostRow
-from app.database.models import Update, UpdateView
+from app.database.models import Update, UpdateCategory, UpdateView
 from app.models.updates import (
     AcknowledgeUpdate,
     AllComments,
@@ -49,19 +49,36 @@ def _live(now: int):
     return Update.expires_at > now
 
 
-def _feed_doc(row: Update) -> dict:
+def _feed_doc(row: Update, categories: list[str]) -> dict:
     # Same shape the Redis document had. user_id is deliberately not exposed.
     return {
         "update_id": row.update_id,
         "nickname": row.nickname,
         "media": row.media,
         "text": row.text,
-        "category": row.category,
+        "categories": categories,
         "hashtag": row.hashtag,
         "annotated": row.annotated,
         "annotations": row.annotations,
         "safety": row.safety,
     }
+
+
+async def _categories_for(
+    db: AsyncSession, update_ids: list[str]
+) -> dict[str, list[str]]:
+    """One query for a whole page's categories instead of a per-row trip."""
+    if not update_ids:
+        return {}
+    result = await db.execute(
+        select(UpdateCategory.update_id, UpdateCategory.category).where(
+            UpdateCategory.update_id.in_(update_ids)
+        )
+    )
+    grouped: dict[str, list[str]] = {}
+    for update_id, category in result:
+        grouped.setdefault(update_id, []).append(category)
+    return grouped
 
 
 def _comment_response(row: CommentRow) -> CommentResponse:
@@ -99,12 +116,13 @@ async def write_user_updates(
             nickname=updates.nickname,
             text=updates.text,
             media=media,
-            category=updates.category.value,
-            hashtag=updates.hashtag,
+            hashtag=updates.hashtag if updates.hashtag else None,
             annotated=False,
             expires_at=int(time.time()) + expiration,
         )
     )
+    for category in updates.categories:
+        db.add(UpdateCategory(update_id=update_id, category=category.value))
     await db.commit()
 
     if annotations:
@@ -194,6 +212,9 @@ async def subscribe_updates(
                     )
                 )
                 rows = {row.update_id: row for row in result.scalars()}
+                grouped = await _categories_for(
+                    db, [row.update_id for row in rows.values()]
+                )
 
             for stream_id, update_id in batch:
                 row = rows.get(update_id)
@@ -208,7 +229,7 @@ async def subscribe_updates(
                     "nickname": row.nickname,
                     "media": row.media,
                     "text": row.text,
-                    "category": row.category,
+                    "categories": grouped.get(row.update_id, []),
                     "hashtag": row.hashtag,
                 }
                 yield (
@@ -264,7 +285,6 @@ async def add_annotations(
         sql_update(Update)
         .where(Update.update_id == payload.update_id, _live(now))
         .values(
-            category=payload.category.value,
             annotated=True,
             annotations=[a.model_dump() for a in payload.annotations],
             safety=payload.safety.model_dump(),
@@ -274,6 +294,20 @@ async def add_annotations(
     if result.rowcount == 0:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired"
+        )
+    # The annotator refines the poster's tags: replace the junction rows with
+    # the distinct categories it scored.
+    categories = sorted({annotation.category.value for annotation in payload.annotations})
+    await db.execute(
+        delete(UpdateCategory).where(UpdateCategory.update_id == payload.update_id)
+    )
+    if categories:
+        await db.execute(
+            insert(UpdateCategory),
+            [
+                {"update_id": payload.update_id, "category": category}
+                for category in categories
+            ],
         )
     await db.commit()
     return {"message": "Updated"}
@@ -290,30 +324,43 @@ async def get_updates(
     user: dict = Depends(require_jwe_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    before = request.before or 0   # an offset, as before
+    before = request.before or 0  # seq cursor: only rows below this seq
     limit = request.limit or 20
+    now = int(time.time())
 
-    if annotations:
-        query = select(Update).where(
-        Update.annotated.is_(True), _live(int(time.time()))
-        )
-    else:
-        query = select(Update).where(
-        Update.annotated.is_(False), _live(int(time.time()))
-        )
+    # EXISTS, not JOIN: a post matching several of the user's categories must
+    # appear once, not once per matching tag.
+    query = select(Update).where(_live(now))
     if request.category:
-        query = query.where(Update.category == request.category.value)
+        query = query.where(
+            Update.update_id.in_(
+                select(UpdateCategory.update_id).where(
+                    UpdateCategory.category == request.category.value
+                )
+            )
+        )
     elif request.categories:
-        query = query.where(Update.category.in_([c.value for c in request.categories]))
+        query = query.where(
+            Update.update_id.in_(
+                select(UpdateCategory.update_id).where(
+                    UpdateCategory.category.in_([c.value for c in request.categories])
+                )
+            )
+        )
     elif request.hashtags:
         query = query.where(Update.hashtag.in_(request.hashtags))
     elif request.user_ids:
         query = query.where(Update.user_id.in_(request.user_ids))
 
-    # Newest first.
-    query = query.order_by(Update.seq.desc()).offset(before).limit(limit)
+    # Newest first. The cursor is on seq, so pages stay stable while new
+    # posts land between requests (an offset would skip or duplicate).
+    if before:
+        query = query.where(Update.seq < before)
+    query = query.order_by(Update.seq.desc()).limit(limit)
     result = await db.execute(query)
-    return [_feed_doc(row) for row in result.scalars()]
+    rows = list(result.scalars())
+    grouped = await _categories_for(db, [row.update_id for row in rows])
+    return [_feed_doc(row, grouped.get(row.update_id, [])) for row in rows]
 
 
 # ---------------------------------------------------------------------------

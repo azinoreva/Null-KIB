@@ -212,15 +212,15 @@ class AcknowledgeUpdate(BaseModel):
 class Media(BaseModel):
     media_url: str  = Field(..., description="The URL of the media", max_length=400)
     media_type: str  = Field(..., description="The type of the media", max_length=10)
-    media_description: str  = Field(..., description="The description of the media", max_length=300)
+    media_description: Optional[str]  = Field(None, description="The description of the media", max_length=300)
 
 
 class updatesModel(BaseModel):
     nickname: str = Field(..., max_length=15, description="The name of the poster")
     media: Optional[Media] = Field(None, description="The media of the update")
     text: str = Field(..., max_length=10000, description="Not encrypted")
-    category: Categories
-    hashtag: str = Field(..., max_length=100, description="This is a tag that is used to deeply root the categories")
+    categories: List[Categories] = Field(..., description="The categories of the update")
+    hashtag: Optional[str] = Field(None, max_length=300, description="This is a tag that is used to deeply root the categories, seperated by commas")
 
 
 class RequestUpdates(BaseModel):
@@ -228,7 +228,7 @@ class RequestUpdates(BaseModel):
     category: Optional[Categories] = Field(None, description="A single category to filter by")
     categories: Optional[List[Categories]] = Field(None, max_length=50, description="Multiple categories to filter by (used by the feed-control preferences). Omit all filters to get every update.")
     hashtags: Optional[List[Annotated[str, Field(max_length=20)]]] = Field(None, max_length = 10)
-    before: Optional[int] = Field(default=0, description="The timestamp before which to retrieve updates", le = 500)
+    before: Optional[int] = Field(default=0, description="Seq cursor: return updates with seq strictly below this value. 0 (the default) starts from the newest page.", ge=0)
     limit: int = Field(default=20, le=500)
 
 
@@ -253,7 +253,7 @@ class UpdatesResponse(BaseModel):
     expires: int
     media: Optional[Media] = Field(None, description="If the update is media, it is in here")
     annotations: Optional[List[Annotations]] = None
-    safety: Optional[ContentSafetyAnnotation] = None
+    safety: Optional[List[Flag]] = None
     annotated: bool = False
 
 
