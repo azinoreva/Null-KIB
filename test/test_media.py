@@ -12,6 +12,7 @@ class Result:
     def __init__(self, rows=None, row=None):
         self._rows = rows or []
         self._row = row
+        self.rowcount = 1
     def scalars(self):
         return iter(self._rows)
     def scalar_one_or_none(self):
@@ -107,11 +108,25 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.status, "pending")
         self.assertEqual(len(s3.calls), 1)
 
-    async def test_download_is_not_authorized_before_verification(self):
-        row = SimpleNamespace(user_id="user", status="pending", retention_expires_at=9999999999)
-        with self.assertRaises(HTTPException) as error:
-            await media.authorize_download("id", {"sub": "user"}, FakeDB(current=row))
-        self.assertEqual(error.exception.status_code, 404)
+    async def test_download_head_verifies_and_updates_before_signing(self):
+        row = SimpleNamespace(object_id="id", user_id="user", object_key="u/k", status="pending", created_at=1, retention_expires_at=9999999999, authorized_maximum=100, recorded_size=40, actual_size=None)
+        db, s3 = FakeDB(current=row), FakeS3(size=90)
+        with patch.object(media, "_storage", return_value=s3), patch.object(media, "_bucket", return_value="bucket"):
+            result = await media.authorize_download("id", {"sub": "user"}, db)
+        self.assertTrue(result["download_url"].startswith("signed:get_object:"))
+        self.assertEqual(s3.calls[0][0], "head")
+        self.assertEqual(s3.calls[1][0], "get_object")
+        self.assertEqual(db.commits, 1)
+
+    async def test_download_rejects_and_deletes_oversized_object(self):
+        row = SimpleNamespace(object_id="id", user_id="user", object_key="u/k", status="pending", created_at=1, retention_expires_at=9999999999, authorized_maximum=100, recorded_size=40, actual_size=None, cleanup_attempts=0)
+        db, s3 = FakeDB(current=row), FakeS3(size=131)
+        with patch.object(media, "_storage", return_value=s3), patch.object(media, "_bucket", return_value="bucket"):
+            with self.assertRaises(HTTPException) as error:
+                await media.authorize_download("id", {"sub": "user"}, db)
+        self.assertEqual(error.exception.status_code, 413)
+        self.assertEqual(s3.calls[0][0], "head")
+        self.assertEqual(s3.calls[1][0], "delete")
 
 
 

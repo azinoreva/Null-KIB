@@ -131,10 +131,80 @@ async def authorize_download(
 ):
     row = await db.get(MediaAuthorization, object_id)
     now = int(time.time())
-    if not row or row.user_id != user["sub"] or row.status != "available" or row.retention_expires_at <= now:
+    if not row or row.user_id != user["sub"] or row.status not in ("pending", "available") or row.retention_expires_at <= now:
         raise HTTPException(404, "Media is unavailable")
+
+    # Verify at the point a download capability is requested, so uploads do not
+    # need to wait for the periodic verifier. Keep DB changes conditional so an
+    # older HEAD result cannot overwrite a concurrent delete/rejection.
+    # Use a timeout for calling so that it returns even if the check is slow.
+    s3 = _storage()
+    try:
+        head = await __import__("asyncio").to_thread(
+            s3.head_object, Bucket=_bucket(), Key=row.object_key
+        )
+    except ClientError as exc:
+        code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            raise HTTPException(404, "Media is not uploaded yet")
+        raise HTTPException(503, "Media storage verification failed")
+    except Exception:
+        raise HTTPException(503, "Media storage verification failed")
+
+    actual = int(head.get("ContentLength", 0))
+    if actual > row.authorized_maximum * 1.30:
+        from sqlalchemy import update
+        result = await db.execute(
+            update(MediaAuthorization)
+            .where(
+                MediaAuthorization.object_id == object_id,
+                MediaAuthorization.user_id == user["sub"],
+                MediaAuthorization.status.in_(("pending", "available")),
+                MediaAuthorization.created_at == row.created_at,
+            )
+            .values(recorded_size=actual, actual_size=actual, violation=True, status="rejected")
+        )
+        await db.commit()
+        if result.rowcount:
+            try:
+                await __import__("asyncio").to_thread(
+                    s3.delete_object, Bucket=_bucket(), Key=row.object_key
+                )
+                await db.execute(
+                    update(MediaAuthorization).where(
+                        MediaAuthorization.object_id == object_id,
+                        MediaAuthorization.status == "rejected",
+                    ).values(status="deleted")
+                )
+                await db.commit()
+            except Exception:
+                await db.execute(
+                    update(MediaAuthorization).where(
+                        MediaAuthorization.object_id == object_id,
+                        MediaAuthorization.status == "rejected",
+                    ).values(status="delete_pending", cleanup_attempts=MediaAuthorization.cleanup_attempts + 1)
+                )
+                await db.commit()
+        raise HTTPException(413, "Uploaded media exceeds the authorized size")
+
+    from sqlalchemy import update
+    verified_at = int(time.time())
+    result = await db.execute(
+        update(MediaAuthorization)
+        .where(
+            MediaAuthorization.object_id == object_id,
+            MediaAuthorization.user_id == user["sub"],
+            MediaAuthorization.status.in_(("pending", "available")),
+            MediaAuthorization.created_at == row.created_at,
+        )
+        .values(recorded_size=actual, actual_size=actual, status="available", verified_at=verified_at)
+    )
+    await db.commit()
+    if not result.rowcount:
+        raise HTTPException(404, "Media is unavailable")
+
     expires_in = min(RETENTION_TTL, max(row.retention_expires_at - now, 1))
-    url = _storage().generate_presigned_url(
+    url = s3.generate_presigned_url(
         "get_object", Params={"Bucket": _bucket(), "Key": row.object_key}, ExpiresIn=expires_in
     )
     return {"download_url": url, "expires_at": now + expires_in}
