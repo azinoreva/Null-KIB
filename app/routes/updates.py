@@ -50,10 +50,14 @@ def _live(now: int):
 
 
 def _feed_doc(row: Update, categories: list[str]) -> dict:
-    # Same shape the Redis document had. user_id is deliberately not exposed.
+    # Same shape the Redis document had.
     return {
         "update_id": row.update_id,
+        # The seq is the pagination cursor: the client sends the lowest seq it
+        # has seen back as `before`, so it has to travel with every row.
+        "seq": row.seq,
         "nickname": row.nickname,
+        "user_id": row.user_id,
         "media": row.media,
         "text": row.text,
         "categories": categories,
@@ -85,6 +89,7 @@ def _comment_response(row: CommentRow) -> CommentResponse:
     return CommentResponse(
         update_id=row.update_id,
         comment_id=row.comment_id,
+        media=row.media,
         user_id=row.user_id,
         nickname=row.nickname,
         text=row.text,
@@ -107,7 +112,7 @@ async def write_user_updates(
     """Write a user update for later annotation and retrieval."""
     user_id = user.get("sub")
     update_id = str(uuid4())
-    media = updates.media.model_dump() if updates.media else None
+    media = updates.media
 
     db.add(
         Update(
@@ -287,7 +292,8 @@ async def add_annotations(
         .values(
             annotated=True,
             annotations=[a.model_dump() for a in payload.annotations],
-            safety=payload.safety.model_dump(),
+            # `safety` is a list of flags, so each one is dumped on its own.
+            safety=[flag.model_dump() for flag in payload.safety],
             expires_at=now + expiration,
         )
     )
@@ -393,6 +399,7 @@ async def comment_to_post(
     row = CommentRow(
         comment_id=str(uuid4()),
         update_id=comment.update_id,
+        media=comment.media,
         reply_to=None,
         at_user=comment.at_user,
         user_id=user.get("sub"),
@@ -431,6 +438,8 @@ async def comment_to_comment(
         comment_id=str(uuid4()),
         update_id=comment.update_id,
         reply_to=comment.reply_to,
+        media=comment.media,
+
         at_user=comment.at_user,
         user_id=user.get("sub"),
         nickname=comment.nickname,

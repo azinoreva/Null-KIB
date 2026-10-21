@@ -7,6 +7,7 @@ class MediaType(Enum):
     IMAGE = "image"
     VIDEO = "video"
     AUDIO = "audio"
+    DOCUMENT = "document"   # This is for pdf, docx, etc.
 
 class ServerType(Enum):
     PRIVATE = "private"

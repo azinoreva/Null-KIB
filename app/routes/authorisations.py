@@ -69,6 +69,7 @@ async def server_entry(
     redis: Redis = Depends(get_redis_client),
 ):
     # TODO: check invite_pin against redis and check server capacity.
+
     if settings.server_type == "private" and passport.invite_pin is None:
         logger.warning(
             "Server entry rejected request_id=%s reason=invite_required",
@@ -96,7 +97,9 @@ async def server_entry(
 
     user_id = payload["sub"]
     public_key = payload["pub"]
-
+    if passport.user_id == "server_owner":
+        raise HTTPException(status_code=403, detail="Invalid passport")
+    
     if user_id != passport.user_id:
         logger.warning(
             "Server entry rejected request_id=%s reason=passport_subject_mismatch",

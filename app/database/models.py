@@ -80,11 +80,11 @@ class Update(Base):
     user_id: Mapped[str] = mapped_column(String(36))  # JWT sub, set at insert
     nickname: Mapped[str] = mapped_column(String(15))
     text: Mapped[str] = mapped_column(Text)
-    media: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    hashtag: Mapped[str] = mapped_column(String(100), nullable=True)
+    media: Mapped[bool | False] = mapped_column(Boolean, default=False, server_default="0")
+    hashtag: Mapped[str | None] = mapped_column(String(300), nullable=True)
     annotated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     annotations: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    safety: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    safety: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
     # Progress counters (#28). Mutate with `col = col + 1`, never read-modify-write.
     views: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -130,6 +130,7 @@ class Comment(Base):
     reply_to: Mapped[str | None] = mapped_column(String(36), nullable=True)
     at_user: Mapped[str | None] = mapped_column(String(100), nullable=True)
     user_id: Mapped[str] = mapped_column(String(36))
+    media: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     nickname: Mapped[str | None] = mapped_column(String(40), nullable=True)
     text: Mapped[str] = mapped_column(Text)
 

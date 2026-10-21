@@ -209,15 +209,11 @@ class AcknowledgeUpdate(BaseModel):
 
 # So updates are public, private updates are simply messages sent to everyone on
 # updates list while global updates are not encrypted
-class Media(BaseModel):
-    media_url: str  = Field(..., description="The URL of the media", max_length=400)
-    media_type: str  = Field(..., description="The type of the media", max_length=10)
-    media_description: Optional[str]  = Field(None, description="The description of the media", max_length=300)
 
 
 class updatesModel(BaseModel):
     nickname: str = Field(..., max_length=15, description="The name of the poster")
-    media: Optional[Media] = Field(None, description="The media of the update")
+    media: bool = Field(..., description="Whether the update contains media")
     text: str = Field(..., max_length=10000, description="Not encrypted")
     categories: List[Categories] = Field(..., description="The categories of the update")
     hashtag: Optional[str] = Field(None, max_length=300, description="This is a tag that is used to deeply root the categories, seperated by commas")
@@ -251,7 +247,7 @@ class UpdatesResponse(BaseModel):
     nickname: Optional[str] = Field(None, description="The name of the poster")
     text: str = Field(..., description="Not encrypted text", max_length=10000)
     expires: int
-    media: Optional[Media] = Field(None, description="If the update is media, it is in here")
+    media: bool = False
     annotations: Optional[List[Annotations]] = None
     safety: Optional[List[Flag]] = None
     annotated: bool = False
@@ -270,6 +266,7 @@ class Comment(BaseModel):
     update_id: str  = Field(..., max_length=40)
     reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment", max_length=40)  
     at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment", max_length=100) 
+    media: bool = False
     nickname: Optional[str] = Field(None, description="The name of the poster", max_length=40) 
     text: str = Field(..., description="Not encrypted text")  
 
@@ -280,6 +277,7 @@ class CommentResponse(BaseModel):
     user_id: str
     nickname: Optional[str] = Field(None, description="The name of the poster")
     text: str = Field(..., description="Not encrypted text")
+    media: bool = False
     reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
     at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
 
