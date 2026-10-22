@@ -80,7 +80,7 @@ class Update(Base):
     user_id: Mapped[str] = mapped_column(String(36))  # JWT sub, set at insert
     nickname: Mapped[str] = mapped_column(String(15))
     text: Mapped[str] = mapped_column(Text)
-    media: Mapped[bool | False] = mapped_column(Boolean, default=False, server_default="0")
+    media: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     hashtag: Mapped[str | None] = mapped_column(String(300), nullable=True)
     annotated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     annotations: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)

@@ -52,7 +52,7 @@ class MediaAuthorization(Base):
 
 
 class UploadRequest(BaseModel):
-    media_type: str = Field(pattern="^(image|video)$")
+    media_type: str = Field(pattern="^(image|video|audio)$")
     declared_size: int = Field(gt=0)
 
 
@@ -81,7 +81,19 @@ async def authorize_upload(
     redis = Depends(get_redis_client),
 ):
     now = int(time.time())
-    maximum = int(os.getenv("MEDIA_IMAGE_MAX_BYTES" if body.media_type == "image" else "MEDIA_VIDEO_MAX_BYTES", str(1_000_000 if body.media_type == "image" else 100_000_000)))
+    maximum_key = {
+        "image": "MEDIA_IMAGE_MAX_BYTES",
+        "video": "MEDIA_VIDEO_MAX_BYTES",
+        "audio": "MEDIA_AUDIO_MAX_BYTES",
+    }[body.media_type]
+    default_maximum = {
+        "image": 1_000_000,
+        "video": 250_000_000,
+        "audio": 50_000_000,
+    }[body.media_type]
+    # Environment settings may lower these limits, but cannot raise the
+    # product maximum enforced by the client.
+    maximum = min(int(os.getenv(maximum_key, str(default_maximum))), default_maximum)
     if body.declared_size > maximum:
         raise HTTPException(413, "Declared media size exceeds the configured maximum")
     user_id = user["sub"]
@@ -90,7 +102,8 @@ async def authorize_upload(
         raise HTTPException(429, "Upload authorization rate limited", headers={"Retry-After": str(retry)})
     # Insert authorization before signing so issued capabilities are accounted for.
     object_id = str(uuid.uuid4())
-    key = f"{user_id}/{object_id}"
+    extension = {"image": "webp", "video": "mp4", "audio": "mp3"}[body.media_type]
+    key = f"{user_id}/{object_id}.{extension}"
     row = MediaAuthorization(
         object_id=object_id, server_id=settings.server_id, user_id=user_id, object_key=key,
         media_type=body.media_type, declared_size=body.declared_size,

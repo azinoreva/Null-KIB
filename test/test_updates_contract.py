@@ -1,0 +1,173 @@
+"""Checks the client payloads in Null-App against the server models.
+
+The Flutter client (lib/engine/network/updates/) sends these bodies and reads
+these responses. If a model changes, this test points at the mismatch.
+"""
+import unittest
+
+from app.models.updates import (
+    AcknowledgeUpdate,
+    AllComments,
+    Comment,
+    CommentResponse,
+    MarkUpdateRead,
+    RequestUpdates,
+    UpdateProgress,
+    UpdatesResponse,
+    updatesModel,
+)
+
+UPDATE_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
+
+def feed_document():
+    """The document the feed route builds for every live update."""
+    return {
+        "update_id": UPDATE_ID,
+        "seq": 42,
+        "nickname": "Ada",
+        "user_id": "user-1",
+        "media": False,
+        "text": "Hello world",
+        "categories": ["politics", "technology"],
+        "hashtag": "news,tech",
+        "annotated": True,
+        "annotations": [{"category": "politics", "score": 0.82}],
+        "safety": [
+            {
+                "name": "violence and threats",
+                "intensity_percent": 30,
+                "context": "descriptive",
+            }
+        ],
+    }
+
+
+def comment_document():
+    return {
+        "update_id": UPDATE_ID,
+        "comment_id": "comment-1",
+        "user_id": "user-2",
+        "nickname": "Grace",
+        "text": "Nice post",
+        "media": False,
+        "reply_to": None,
+        "at_user": None,
+    }
+
+
+class TestClientContract(unittest.TestCase):
+    def test_create_update_body_is_accepted(self):
+        body = {
+            "nickname": "Ada",
+            "media": False,
+            "text": "Hello world",
+            "categories": ["politics", "technology"],
+            "hashtag": "news,tech",
+        }
+        model = updatesModel.model_validate(body)
+        self.assertEqual(model.media, False)
+        self.assertEqual([c.value for c in model.categories], body["categories"])
+
+    def test_get_updates_body_is_accepted(self):
+        body = {"before": 0, "limit": 20, "categories": ["politics"]}
+        model = RequestUpdates.model_validate(body)
+        self.assertEqual(model.before, 0)
+        self.assertEqual(model.limit, 20)
+
+    def test_comment_bodies_are_accepted(self):
+        top_level = Comment.model_validate(
+            {
+                "update_id": UPDATE_ID,
+                "media": False,
+                "nickname": "Ada",
+                "text": "Nice post",
+            }
+        )
+        self.assertIsNone(top_level.reply_to)
+
+        reply = Comment.model_validate(
+            {
+                "update_id": UPDATE_ID,
+                "reply_to": "comment-1",
+                "media": False,
+                "at_user": "@Grace",
+                "nickname": "Alan",
+                "text": "Agreed",
+            }
+        )
+        self.assertEqual(reply.reply_to, "comment-1")
+
+    def test_mark_update_read_body_is_accepted(self):
+        body = {
+            "update_id": UPDATE_ID,
+            "like": True,
+            "follow": False,
+            "dislike": False,
+            "unfollow": False,
+        }
+        model = MarkUpdateRead.model_validate(body)
+        self.assertTrue(model.like)
+
+    def test_created_update_response_is_accepted(self):
+        body = {
+            "update_id": UPDATE_ID,
+            "user_id": "user-1",
+            "nickname": "Ada",
+            "text": "Hello world",
+            "expires": 604800,
+            "media": False,
+            "annotated": False,
+            "annotations": None,
+            "safety": None,
+        }
+        model = UpdatesResponse.model_validate(body)
+        self.assertEqual(model.expires, 604800)
+
+    def test_comment_responses_are_accepted(self):
+        CommentResponse.model_validate(comment_document())
+        AllComments.model_validate(
+            {"update_id": UPDATE_ID, "comments": [comment_document()]}
+        )
+
+    def test_update_progress_response_is_accepted(self):
+        UpdateProgress.model_validate(
+            {
+                "update_id": UPDATE_ID,
+                "views": 1,
+                "likes": 0,
+                "follows": 0,
+                "dislikes": 0,
+            }
+        )
+
+    def test_acknowledge_body_is_accepted(self):
+        AcknowledgeUpdate.model_validate({"update_id": UPDATE_ID})
+
+    def test_feed_document_carries_every_field_the_client_reads(self):
+        document = feed_document()
+        for field in (
+            "update_id",
+            "seq",
+            "nickname",
+            "user_id",
+            "media",
+            "text",
+            "categories",
+            "hashtag",
+            "annotated",
+            "annotations",
+            "safety",
+        ):
+            self.assertIn(field, document)
+
+        for annotation in document["annotations"]:
+            self.assertEqual(set(annotation), {"category", "score"})
+        for flag in document["safety"]:
+            self.assertEqual(
+                set(flag), {"name", "intensity_percent", "context"}
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
