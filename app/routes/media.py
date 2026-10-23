@@ -52,8 +52,9 @@ class MediaAuthorization(Base):
 
 
 class UploadRequest(BaseModel):
-    media_type: str = Field(pattern="^(image|video|audio)$")
+    media_type: str = Field(pattern="^(image|video|audio|file)$")
     declared_size: int = Field(gt=0)
+    encrypted: bool = False
 
 
 def _storage():
@@ -85,16 +86,21 @@ async def authorize_upload(
         "image": "MEDIA_IMAGE_MAX_BYTES",
         "video": "MEDIA_VIDEO_MAX_BYTES",
         "audio": "MEDIA_AUDIO_MAX_BYTES",
+        "file": "MEDIA_FILE_MAX_BYTES",
     }[body.media_type]
     default_maximum = {
         "image": 1_000_000,
         "video": 250_000_000,
         "audio": 50_000_000,
+        "file": 250_000_000,
     }[body.media_type]
     # Environment settings may lower these limits, but cannot raise the
     # product maximum enforced by the client.
     maximum = min(int(os.getenv(maximum_key, str(default_maximum))), default_maximum)
-    if body.declared_size > maximum:
+    # XChaCha20-Poly1305 adds a 16-byte authentication tag to the compressed
+    # cleartext size. Keep that fixed overhead within the authorization cap.
+    authorized_maximum = maximum + (16 if body.encrypted else 0)
+    if body.declared_size > authorized_maximum:
         raise HTTPException(413, "Declared media size exceeds the configured maximum")
     user_id = user["sub"]
     if not await allow_upload(redis, user_id, body.declared_size):
@@ -102,12 +108,14 @@ async def authorize_upload(
         raise HTTPException(429, "Upload authorization rate limited", headers={"Retry-After": str(retry)})
     # Insert authorization before signing so issued capabilities are accounted for.
     object_id = str(uuid.uuid4())
-    extension = {"image": "webp", "video": "mp4", "audio": "mp3"}[body.media_type]
+    extension = "enc" if body.encrypted else {
+        "image": "webp", "video": "mp4", "audio": "mp3", "file": "bin"
+    }[body.media_type]
     key = f"{user_id}/{object_id}.{extension}"
     row = MediaAuthorization(
         object_id=object_id, server_id=settings.server_id, user_id=user_id, object_key=key,
         media_type=body.media_type, declared_size=body.declared_size,
-        authorized_maximum=maximum, recorded_size=body.declared_size,
+        authorized_maximum=authorized_maximum, recorded_size=body.declared_size,
         created_at=now, upload_expires_at=now + UPLOAD_TTL,
         retention_expires_at=now + RETENTION_TTL, status="pending",
     )
@@ -129,7 +137,7 @@ async def authorize_upload(
         "object_id": object_id, "upload_url": upload_url, "delete_url": delete_url,
         "upload_expires_at": row.upload_expires_at,
         "delete_expires_at": now + RETENTION_TTL,
-        "authorized_maximum": maximum, "recorded_size": body.declared_size,
+        "authorized_maximum": authorized_maximum, "recorded_size": body.declared_size,
         "quota_check_interval": 20,
         "rate_limit": {"window_seconds": 7200, "backoff_minutes": os.getenv("MEDIA_BACKOFF_MINUTES", "2,4,8").split(",")},
         "daily_quota_bytes": int(os.getenv("MEDIA_DAILY_QUOTA_BYTES", str(1024**3))),

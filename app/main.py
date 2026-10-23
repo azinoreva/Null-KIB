@@ -224,6 +224,8 @@ class BodySizeLimiter:
             return
 
         total_size = 0
+
+        max_size = 2_000_000 if scope["path"].rstrip("/").endswith("/message") else self.max_size
         body_done = False
 
         async def limited_receive():
@@ -243,7 +245,7 @@ class BodySizeLimiter:
             if message["type"] == "http.request":
                 body = message.get("body", b"")
                 total_size += len(body)
-                if total_size > self.max_size:
+                if total_size > max_size:
                     body_done = True
                     raise CustomPayloadTooLargeException()
                 if not message.get("more_body", False):

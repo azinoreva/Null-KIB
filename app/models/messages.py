@@ -55,6 +55,8 @@ class MessageType(IntEnum):
     webrtc_signal = 35   # Relays WebRTC SDP/ICE candidates for peer-to-peer audio/video
     annotation = 36
     updates = 37        # "User status updates"
+    
+    voice_note = 38 
 
 
 # Note that metadata can be used to expand this. But this is version 1
@@ -87,7 +89,7 @@ class Message(BaseModel):
     logicalId: str  = Field(..., description="The logical ID of the message", max_length=36)
     conversationId:str  = Field(..., description="The conversation id of the message usually the user_id", max_length=36)
     messageType: MessageType
-    message: str  = Field(..., description="The message to send", max_length=10000)
+    message: str  = Field(..., description="The message to send", max_length=1000000000)
     messageOrder: Optional[int] = Field(None, description="The order of the message in the conversation", le=10000000000)
     nonce: str  = Field(..., description="The nonce of the message", max_length=36)
     senderSequence: int = Field(..., description="The sequence of the message", le=10000000000)

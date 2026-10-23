@@ -19,7 +19,7 @@ class Settings:
 	invitation_jws_key: str = os.getenv("INVITATION_JWS_KEY", "")
 	root_password: str = os.getenv("ROOT_PASSWORD", "")
 	max_media_size: int = int(os.getenv("MAX_MEDIA_SIZE", str(1 * 1024 * 1024 * 1024)))  # Default to 1GB
-	media_url: str = os.getenv("MEDIA_URL", "https://media.null.com")
+	media_url: str = os.getenv("MEDIA_URL", "http://127.0.0.1:9000")
 	server_name: str = os.getenv("SERVER_NAME", "Null-Official")
 	server_id: str = os.getenv("SERVER_ID", "server_2")
 	upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "")
