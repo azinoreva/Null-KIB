@@ -19,7 +19,7 @@ from app.utility.limiter import allow_upload
 from app.utility._redis import get_redis_client
 from app.utility.config import settings
 
-router = APIRouter(prefix="/media", tags=["media"])
+router = APIRouter(prefix="", tags=["media"])
 UPLOAD_TTL = 3600
 RETENTION_TTL = 7 * 24 * 3600
 DAY = 86400
