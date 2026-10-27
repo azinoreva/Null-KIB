@@ -57,6 +57,7 @@ def _feed_doc(row: Update, categories: list[str]) -> dict:
         # has seen back as `before`, so it has to travel with every row.
         "seq": row.seq,
         "nickname": row.nickname,
+        "avatar": row.avatar,
         "user_id": row.user_id,
         "media": row.media,
         "text": row.text,
@@ -92,6 +93,7 @@ def _comment_response(row: CommentRow) -> CommentResponse:
         media=row.media,
         user_id=row.user_id,
         nickname=row.nickname,
+        avatar=row.avatar,
         text=row.text,
         reply_to=row.reply_to,
         at_user=row.at_user,
@@ -119,6 +121,7 @@ async def write_user_updates(
             update_id=update_id,
             user_id=user_id,
             nickname=updates.nickname,
+            avatar=updates.avatar,
             text=updates.text,
             media=media,
             hashtag=updates.hashtag if updates.hashtag else None,
@@ -143,6 +146,7 @@ async def write_user_updates(
         update_id=update_id,
         user_id=user_id,
         nickname=updates.nickname,
+        avatar=updates.avatar,
         text=updates.text,
         expires=expiration,
         media=media,
@@ -404,6 +408,7 @@ async def comment_to_post(
         at_user=comment.at_user,
         user_id=user.get("sub"),
         nickname=comment.nickname,
+        avatar=comment.avatar,
         text=comment.text,
     )
     db.add(row)
@@ -439,7 +444,7 @@ async def comment_to_comment(
         update_id=comment.update_id,
         reply_to=comment.reply_to,
         media=comment.media,
-
+        avatar=comment.avatar,
         at_user=comment.at_user,
         user_id=user.get("sub"),
         nickname=comment.nickname,
