@@ -79,7 +79,9 @@ class Update(Base):
     update_id: Mapped[str] = mapped_column(String(36), unique=True)
     user_id: Mapped[str] = mapped_column(String(36))  # JWT sub, set at insert
     nickname: Mapped[str] = mapped_column(String(15))
-    avatar: Mapped[str] = mapped_column(String(5000))
+    avatar: Mapped[str] = mapped_column(
+        String(5000), default="", server_default=""
+    )
     text: Mapped[str] = mapped_column(Text)
     media: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     hashtag: Mapped[str | None] = mapped_column(String(300), nullable=True)
@@ -133,7 +135,9 @@ class Comment(Base):
     user_id: Mapped[str] = mapped_column(String(36))
     media: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     nickname: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    avatar: Mapped[str] = mapped_column(String(5000))
+    avatar: Mapped[str] = mapped_column(
+        String(5000), default="", server_default=""
+    )
     text: Mapped[str] = mapped_column(Text)
 
 

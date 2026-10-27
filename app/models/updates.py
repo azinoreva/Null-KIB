@@ -213,6 +213,7 @@ class AcknowledgeUpdate(BaseModel):
 
 class updatesModel(BaseModel):
     nickname: str = Field(..., max_length=15, description="The name of the poster")
+    avatar: Optional[str] = Field(None, max_length=5000, description="Avatar spec or URL for the poster")
     media: bool = Field(..., description="Whether the update contains media")
     text: str = Field(..., max_length=10000, description="Not encrypted")
     categories: List[Categories] = Field(..., description="The categories of the update")
@@ -245,6 +246,7 @@ class UpdatesResponse(BaseModel):
     update_id: str
     user_id: str
     nickname: Optional[str] = Field(None, description="The name of the poster")
+    avatar: Optional[str] = Field(None, description="Avatar spec or URL for the poster")
     text: str = Field(..., description="Not encrypted text", max_length=10000)
     expires: int
     media: bool = False
@@ -268,6 +270,7 @@ class Comment(BaseModel):
     at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment", max_length=100) 
     media: bool = False
     nickname: Optional[str] = Field(None, description="The name of the poster", max_length=40) 
+    avatar: Optional[str] = Field(None, max_length=5000, description="Avatar spec or URL for the poster")
     text: str = Field(..., description="Not encrypted text")  
 
 
@@ -276,6 +279,7 @@ class CommentResponse(BaseModel):
     comment_id: str
     user_id: str
     nickname: Optional[str] = Field(None, description="The name of the poster")
+    avatar: Optional[str] = Field(None, description="Avatar spec or URL for the poster")
     text: str = Field(..., description="Not encrypted text")
     media: bool = False
     reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
