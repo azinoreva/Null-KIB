@@ -229,6 +229,10 @@ class RequestUpdates(BaseModel):
     limit: int = Field(default=20, le=500)
 
 
+class RequestUpdate(BaseModel):
+    update_id: str = Field(..., max_length=40, description="The id of the update to fetch")
+
+
 # Return a list of hashtags that are available or trending.
 class ReturnListAvailable(BaseModel):
     hashtags: List[str] = Field(..., max_length=50, description="The list of hashtags")

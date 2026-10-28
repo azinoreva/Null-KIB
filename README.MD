@@ -664,6 +664,10 @@ is deliberately **not** exposed in the feed.
 Offsets shift as new posts arrive, so a client paging a live feed can see a repeat. Offsets above
 500 are rejected.
 
+`POST /api/get_update` with `{ "update_id": "…" }` returns one document in the same shape — used by
+the client to resolve a reposted post that isn't in its local cache. Missing or expired posts are a
+404.
+
 ### 10.3 Comments
 
 | Route | Behaviour |
@@ -794,6 +798,7 @@ All paths are under `/api` unless noted. "Rule" is the key in `app/rules.py`.
 | `WS` | `/messages/ws` | user token | Live messaging |
 | `POST` | `/updates` | user | Publish an update |
 | `POST` | `/get_updates` | user | Feed query |
+| `POST` | `/get_update` | user | Single update by id |
 | `POST` | `/comment_to_post` | user | Comment |
 | `POST` | `/comment_to_comment` | user | Reply |
 | `POST` | `/check_comments?update_id=` | user | Read comments |
@@ -841,7 +846,8 @@ denied. Denial returns `429 {"detail":"Too many requests"}` after a deliberate d
 `min((stage+1)·1.5, 6)` seconds. Counters are atomic (a Redis Lua script) and shared by all workers.
 
 Key rules: `/api/message` `60-1_300-5_1000-30` · `/api/messages` `60-1_200-5_500-30` ·
-`/api/updates` `10-1_30-5_60-15` · `/api/get_updates` `30-1_100-5` · admin and annotator login
+`/api/updates` `10-1_30-5_60-15` · `/api/get_updates` `30-1_100-5` · `/api/get_update`
+`30-1_100-5` · admin and annotator login
 `5-1_10-5_20-15` · `/api/federation/messages` `600-1_3000-5_10000-30`.
 
 > **Important — how limits are keyed today.** The limiter runs *before* authentication, so it cannot

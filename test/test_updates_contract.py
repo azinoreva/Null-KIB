@@ -11,6 +11,7 @@ from app.models.updates import (
     Comment,
     CommentResponse,
     MarkUpdateRead,
+    RequestUpdate,
     RequestUpdates,
     UpdateProgress,
     UpdatesResponse,
@@ -74,6 +75,10 @@ class TestClientContract(unittest.TestCase):
         model = RequestUpdates.model_validate(body)
         self.assertEqual(model.before, 0)
         self.assertEqual(model.limit, 20)
+
+    def test_get_update_body_is_accepted(self):
+        model = RequestUpdate.model_validate({"update_id": UPDATE_ID})
+        self.assertEqual(model.update_id, UPDATE_ID)
 
     def test_comment_bodies_are_accepted(self):
         top_level = Comment.model_validate(

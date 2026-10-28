@@ -23,6 +23,7 @@ from app.models.updates import (
     Comment,
     CommentResponse,
     MarkUpdateRead,
+    RequestUpdate,
     RequestUpdates,
     SentAnnotations,
     UpdateProgress,
@@ -371,6 +372,32 @@ async def get_updates(
     rows = list(result.scalars())
     grouped = await _categories_for(db, [row.update_id for row in rows])
     return [_feed_doc(row, grouped.get(row.update_id, [])) for row in rows]
+
+
+@router.post("/get_update")
+async def get_update(
+    request: RequestUpdate,
+    user: dict = Depends(require_jwe_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetch a single live update by id.
+
+    Reposts carry only the id of the post they quote, so a client that doesn't
+    have it cached resolves it here. The document is the same shape the feed
+    returns; expired or missing posts are a 404.
+    """
+    now = int(time.time())
+    result = await db.execute(
+        select(Update).where(Update.update_id == request.update_id, _live(now))
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Update not found or expired",
+        )
+    grouped = await _categories_for(db, [row.update_id])
+    return _feed_doc(row, grouped.get(row.update_id, []))
 
 
 # ---------------------------------------------------------------------------
