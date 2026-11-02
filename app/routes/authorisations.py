@@ -11,7 +11,14 @@ from redis.asyncio import Redis
 
 from app.utility._redis import get_redis_client
 from app.log import logger
-from app.utility.auth import issue_session, verify_passport
+from app.utility.auth import (
+    issue_session,
+    require_jwe_auth,
+    revoke_session,
+    rotate_refresh_token,
+    verify_passport,
+    verify_refresh_token,
+)
 from app.utility.config import settings
 from app.utility.limiter import allow_server_entry, get_client_ip
 
@@ -193,3 +200,27 @@ async def server_challenge(
         refresh_token=session["refresh_token"],
         expires=ACCESS_EXPIRES_MINUTES * 60,
     )
+
+
+@router.post("/refresh")
+async def refresh_token(
+    token: dict = Depends(verify_refresh_token),
+):
+    session = await rotate_refresh_token(
+        token,
+        access_expires_minutes=ACCESS_EXPIRES_MINUTES,
+        refresh_expires_minutes=REFRESH_EXPIRES_MINUTES,
+    )
+    return SignInReturn(
+        access_token=session["access_token"],
+        refresh_token=session["refresh_token"],
+        expires=ACCESS_EXPIRES_MINUTES * 60,
+    )
+
+
+@router.post("/logout")
+async def logout(
+    user: dict = Depends(require_jwe_auth),
+):
+    await revoke_session(user)
+    return {"detail": "Logged out"}

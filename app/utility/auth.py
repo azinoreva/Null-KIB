@@ -139,6 +139,15 @@ def _blocked_jti_key(jti: str) -> str:
     return f"blocked_jti:{jti}"
 
 
+async def _ensure_session_not_blocked(payload: dict[str, Any]) -> None:
+    jti = payload.get("jti")
+    if jti and await _redis.get(_blocked_jti_key(jti)):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session revoked",
+        )
+
+
 async def _decode_jws(token: str) -> dict[str, Any]:
     secret = _get_jws_secret()
     try:
@@ -170,11 +179,16 @@ def create_access_token(
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def create_annotator_token(annotator_id: str, expires_minutes: int | None = None) -> str:
+def create_annotator_token(
+    annotator_id: str,
+    expires_minutes: int | None = None,
+    jti: str | None = None,
+) -> str:
     exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
     secret = _get_jws_secret()
     payload: dict[str, Any] = {
         "sub": annotator_id,
+        "jti": jti or str(uuid4()),
         "iat": int(time.time()),
         "exp": int(time.time()) + (exp_minutes * 60),
         "type": "annotator",
@@ -186,8 +200,9 @@ async def verify_access_token(token: str) -> dict[str, Any]:
     payload = await _decode_jws(token)
     if payload.get("type") != "access":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
-    if not payload.get("sub"):
+    if not payload.get("sub") or not payload.get("jti"):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
+    await _ensure_session_not_blocked(payload)
     return payload
 
 
@@ -218,9 +233,10 @@ async def require_annotator_auth(
     payload = await _decode_jws(token)
     if payload.get("type") != "annotator":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Wrong token type")
-    if not payload.get("sub"):
+    if not payload.get("sub") or not payload.get("jti"):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
 
+    await _ensure_session_not_blocked(payload)
     request.state.user_id = payload.get("sub")
     return payload
 
@@ -310,10 +326,15 @@ async def verify_refresh_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
     if not payload.get("sub") or not payload.get("rid") or not payload.get("jti"):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed refresh token")
+    await _ensure_session_not_blocked(payload)
     return payload
 
 
-async def rotate_refresh_token(payload: dict[str, Any]) -> dict[str, str]:
+async def rotate_refresh_token(
+    payload: dict[str, Any],
+    access_expires_minutes: int | None = None,
+    refresh_expires_minutes: int | None = None,
+) -> dict[str, str]:
     """
     Call this inside the refresh endpoint after verify_refresh_token.
     Returns a fresh access+refresh pair, or raises 401.
@@ -333,7 +354,12 @@ async def rotate_refresh_token(payload: dict[str, Any]) -> dict[str, str]:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token reuse detected")
 
     await _redis.delete(_refresh_key(refresh_id))
-    return await issue_session(payload["sub"], jti)
+    return await issue_session(
+        payload["sub"],
+        jti,
+        access_expires_minutes=access_expires_minutes,
+        refresh_expires_minutes=refresh_expires_minutes,
+    )
 
 
 async def revoke_session(payload: dict[str, Any]) -> None:
@@ -456,4 +482,3 @@ async def decrypt_token(token: str, password: str) -> dict:
 
     except Exception:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-

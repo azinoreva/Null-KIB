@@ -431,10 +431,10 @@ Claims: `sub`, `iat`, `exp`, `type`; access/refresh also carry `jti` (the sessio
 carries `rid` (this specific token's Redis row).
 
 **Refresh rotation** with reuse detection is implemented in `app/utility/auth.py`
-(`rotate_refresh_token`, `revoke_session`): a refresh token is consumed on use, and presenting an
-already-consumed one blocks the whole session. No user-facing refresh route is currently mounted.
-Revocation is checked at refresh time, so an **access token stays valid until it expires (24 h)**
-even after logout.
+(`rotate_refresh_token`, `revoke_session`) and exposed through `POST /api/auth/refresh`: a refresh
+token is consumed on use, and presenting an already-consumed one blocks the whole session.
+`POST /api/auth/logout` blocks the session JTI and revokes its refresh session. Protected
+dependencies check the blocklist, so revoked access and annotator tokens are rejected immediately.
 
 ### 7.3 Invitations
 
