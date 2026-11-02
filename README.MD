@@ -412,7 +412,7 @@ Checks, in order: private-server pin present → passport signature and expiry (
 The challenge is deleted on first read, so a wrong answer burns it. Returns:
 
 ```json
-{ "access_token": "…", "refresh_token": "…", "expires": 86400 }
+{ "access_token": "…", "refresh_token": "…", "expires": 3600 }
 ```
 
 ### 7.2 Token types
@@ -422,7 +422,7 @@ type is rejected by every other type's dependency.
 
 | `type` | Used for | Lifetime | Dependency |
 |---|---|---|---|
-| `access` | User API and user WebSocket | 24 h | `require_jwe_auth` |
+| `access` | User API and user WebSocket | 60 min | `require_jwe_auth` |
 | `refresh_token` | Obtaining a new session | 7 days (user), 3–30 days (annotator) | `verify_refresh_token` |
 | `annotator` | Annotator routes | 10 days at login, 24 h on refresh | `require_annotator_auth` |
 | `admin` | Admin routes | `JWE_EXP_MINUTES` (60) | `require_admin_auth` |
@@ -433,8 +433,9 @@ carries `rid` (this specific token's Redis row).
 **Refresh rotation** with reuse detection is implemented in `app/utility/auth.py`
 (`rotate_refresh_token`, `revoke_session`) and exposed through `POST /api/auth/refresh`: a refresh
 token is consumed on use, and presenting an already-consumed one blocks the whole session.
-`POST /api/auth/logout` blocks the session JTI and revokes its refresh session. Protected
-dependencies check the blocklist, so revoked access and annotator tokens are rejected immediately.
+`POST /api/auth/logout` accepts the refresh token in the JSON payload, deletes its refresh session,
+and blocks the session JTI. Protected dependencies check the blocklist, so revoked access and
+annotator tokens are rejected immediately.
 
 ### 7.3 Invitations
 
@@ -791,6 +792,8 @@ All paths are under `/api` unless noted. "Rule" is the key in `app/rules.py`.
 | `GET` | `/` *(no prefix)* | none | Health |
 | `POST` | `/auth/server-entry` | none | Passport → challenge |
 | `POST` | `/auth/server-challenge` | none | Signed challenge → session |
+| `POST` | `/auth/refresh` | refresh token | Rotate the refresh token and issue a new session |
+| `POST` | `/auth/logout` | access token + JSON `refresh_token` | Delete the refresh session and revoke the session |
 | `POST` | `/message` | user | Send a message |
 | `GET` | `/messages` | user | Pull inbox |
 | `POST` | `/messages/ack` | user | Acknowledge (≤ 100 ids) |
@@ -993,12 +996,11 @@ These are properties of the code today, listed so they are fixed deliberately ra
 | 5 | **CORS** allows every origin, with credentials | Over-broad for a browser-facing API | Restrict `allow_origins` |
 | 6 | **`receive_media` has no ownership check** and signs the client-supplied `size` | Any signed-in user holding a `file_id` can get a download URL | Track media in a table (owner, allowed recipients) |
 | 7 | **Likes, follows, dislikes are not deduplicated** | Counters can be inflated by repeating the call | Add a per-user interaction table |
-| 8 | **Access tokens outlive logout** (24 h); revocation is checked only at refresh | A stolen access token works until it expires | Shorten access lifetime or check the block-list |
-| 9 | **Annotator credentials use plain `!=`** (not constant-time) | Minor timing side channel | Use `hmac.compare_digest` |
-| 10 | **Unannotated posts are lost from the queue if Redis loses it** | They never appear in feeds | A periodic re-queue of unannotated rows |
-| 11 | **Media router is not mounted** in `routers.py` | `/api/send-media` and `/api/receive_media` do not exist | `api_router.include_router(media_router)` |
-| 12 | **Legacy modules remain** (`routes/servers.py`, `models/server.py`, `models/user.py`, stale rules) from features no longer in this service | Dead code and confusion | Remove, and drop the `servers` import from `routers.py` |
-| 13 | **`/updates/ack` scans the whole queue** (`XRANGE`) | O(queue length) per ack | Track the stream id per update |
+| 8 | **Annotator credentials use plain `!=`** (not constant-time) | Minor timing side channel | Use `hmac.compare_digest` |
+| 9 | **Unannotated posts are lost from the queue if Redis loses it** | They never appear in feeds | A periodic re-queue of unannotated rows |
+| 10 | **Media router is not mounted** in `routers.py` | `/api/send-media` and `/api/receive_media` do not exist | `api_router.include_router(media_router)` |
+| 11 | **Legacy modules remain** (`routes/servers.py`, `models/server.py`, `models/user.py`, stale rules) from features no longer in this service | Dead code and confusion | Remove, and drop the `servers` import from `routers.py` |
+| 12 | **`/updates/ack` scans the whole queue** (`XRANGE`) | O(queue length) per ack | Track the stream id per update |
 | 14 | **The health route checks nothing** | A broken Redis/DB still reports healthy | Add a readiness route |
 
 **Secrets hygiene.** Real secrets in a shared or committed `.env` must be rotated. Keep private

@@ -18,6 +18,7 @@ from app.utility.auth import (
     rotate_refresh_token,
     verify_passport,
     verify_refresh_token,
+    verify_refresh_token_value,
 )
 from app.utility.config import settings
 from app.utility.limiter import allow_server_entry, get_client_ip
@@ -25,7 +26,7 @@ from app.utility.limiter import allow_server_entry, get_client_ip
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
 CHALLENGE_TTL_SECONDS = 60
-ACCESS_EXPIRES_MINUTES = 24 * 60
+ACCESS_EXPIRES_MINUTES = 60
 REFRESH_EXPIRES_MINUTES = 24 * 60 * 7
 
 
@@ -63,6 +64,10 @@ class SignInReturn(BaseModel):
     access_token: str
     refresh_token: str
     expires: int  # seconds
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str = Field(..., max_length=5048)
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +225,11 @@ async def refresh_token(
 
 @router.post("/logout")
 async def logout(
+    body: LogoutRequest,
     user: dict = Depends(require_jwe_auth),
 ):
-    await revoke_session(user)
+    refresh = await verify_refresh_token_value(body.refresh_token)
+    if refresh["sub"] != user["sub"] or refresh["jti"] != user["jti"]:
+        raise HTTPException(status_code=401, detail="Refresh token does not match access token")
+    await revoke_session(refresh)
     return {"detail": "Logged out"}

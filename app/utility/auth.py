@@ -311,13 +311,8 @@ async def issue_session(
     }
 
 
-async def verify_refresh_token(
-    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
-) -> dict[str, Any]:
-    """FastAPI dependency: returns the refresh payload. Does NOT rotate."""
-    if not credentials or not credentials.credentials:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
-    token = credentials.credentials.strip()
+async def verify_refresh_token_value(token: str) -> dict[str, Any]:
+    token = token.strip()
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
 
@@ -328,6 +323,17 @@ async def verify_refresh_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed refresh token")
     await _ensure_session_not_blocked(payload)
     return payload
+
+
+async def verify_refresh_token(
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> dict[str, Any]:
+    """FastAPI dependency: returns the refresh payload. Does NOT rotate."""
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    if not credentials.credentials.strip():
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    return await verify_refresh_token_value(credentials.credentials)
 
 
 async def rotate_refresh_token(
