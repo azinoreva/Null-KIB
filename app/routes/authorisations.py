@@ -11,22 +11,15 @@ from redis.asyncio import Redis
 
 from app.utility._redis import get_redis_client
 from app.log import logger
-from app.utility.auth import (
-    issue_session,
-    require_jwe_auth,
-    revoke_session,
-    rotate_refresh_token,
-    verify_passport,
-    verify_refresh_token,
-    verify_refresh_token_value,
-)
+from app.utility.auth import issue_session, verify_passport
+from app.utility.bans import is_banned
 from app.utility.config import settings
 from app.utility.limiter import allow_server_entry, get_client_ip
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
 CHALLENGE_TTL_SECONDS = 60
-ACCESS_EXPIRES_MINUTES = 60
+ACCESS_EXPIRES_MINUTES = 24 * 60
 REFRESH_EXPIRES_MINUTES = 24 * 60 * 7
 
 
@@ -64,10 +57,6 @@ class SignInReturn(BaseModel):
     access_token: str
     refresh_token: str
     expires: int  # seconds
-
-
-class LogoutRequest(BaseModel):
-    refresh_token: str = Field(..., max_length=5048)
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +98,16 @@ async def server_entry(
 
     user_id = payload["sub"]
     public_key = payload["pub"]
+
+    # The passport just told us who they are: bounce banned accounts here,
+    # before any challenge (and therefore any access token) is ever minted.
+    if await is_banned(user_id):
+        logger.warning(
+            "Server entry rejected request_id=%s reason=banned",
+            getattr(request.state, "request_id", "unknown"),
+        )
+        raise HTTPException(status_code=403, detail="Account banned")
+
     if passport.user_id == "server_owner":
         raise HTTPException(status_code=403, detail="Invalid passport")
     
@@ -205,31 +204,3 @@ async def server_challenge(
         refresh_token=session["refresh_token"],
         expires=ACCESS_EXPIRES_MINUTES * 60,
     )
-
-
-@router.post("/refresh")
-async def refresh_token(
-    token: dict = Depends(verify_refresh_token),
-):
-    session = await rotate_refresh_token(
-        token,
-        access_expires_minutes=ACCESS_EXPIRES_MINUTES,
-        refresh_expires_minutes=REFRESH_EXPIRES_MINUTES,
-    )
-    return SignInReturn(
-        access_token=session["access_token"],
-        refresh_token=session["refresh_token"],
-        expires=ACCESS_EXPIRES_MINUTES * 60,
-    )
-
-
-@router.post("/logout")
-async def logout(
-    body: LogoutRequest,
-    user: dict = Depends(require_jwe_auth),
-):
-    refresh = await verify_refresh_token_value(body.refresh_token)
-    if refresh["sub"] != user["sub"] or refresh["jti"] != user["jti"]:
-        raise HTTPException(status_code=401, detail="Refresh token does not match access token")
-    await revoke_session(refresh)
-    return {"detail": "Logged out"}

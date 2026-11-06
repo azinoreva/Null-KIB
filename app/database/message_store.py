@@ -1,9 +1,8 @@
 """
 All SQL for buffered messages (replaces Redis #10 + #11).
 
-One MessageBody per message, one Inbox row per recipient. Portable SQL only:
-DELETE ... RETURNING needs SQLite 3.35+ (any current Python build) and works
-on Postgres.
+One MessageBody per message, one Inbox row per recipient. PostgreSQL supports
+the DELETE ... RETURNING operation used by the acknowledgement flow.
 """
 import time
 from typing import Iterable, Iterator

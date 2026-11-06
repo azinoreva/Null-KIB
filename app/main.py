@@ -21,6 +21,7 @@ from app.utility.peers import (
 )
 from app.routers import api_router
 from app.database.db import check_db, get_db, close_db, init_db
+from app.utility.bans import load_bans_into_redis
 from app.database.sweeper import stop_sweeper, start_sweeper
 from app.routes.media import start_media_worker, stop_media_worker
 
@@ -354,6 +355,10 @@ def create_app() -> FastAPI:
         # startup, after init_redis
         await init_db()
         await check_db()
+        # Rebuild the Redis ban set from the DB: the DB is the durable record,
+        # Redis is the hot list that passport checks bounce against.
+        banned = await load_bans_into_redis()
+        logger.info("Startup: ban list synced into Redis (%s banned user ids)", banned)
         await start_sweeper()
         await start_media_worker()
         # Federation: pull the directory once so routing works for the very

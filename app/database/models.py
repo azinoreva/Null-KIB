@@ -19,8 +19,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-# BIGINT on Postgres, INTEGER on SQLite (SQLite only autoincrements INTEGER PKs).
-BigPK = BigInteger().with_variant(Integer, "sqlite")
+# PostgreSQL-only deployment uses BIGINT primary keys.
+BigPK = BigInteger
 
 
 class Base(DeclarativeBase):
@@ -163,3 +163,16 @@ class ReportPost(Base):
     reporter: Mapped[str] = mapped_column(String(40), primary_key=True)
     category: Mapped[str] = mapped_column(String(100))
     report: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+
+class BannedUser(Base):
+    """Ban list. The DB row is the durable record; a Redis set mirrors the
+    user_ids so passport checks can bounce with a single SISMEMBER
+    (see app.utility.bans)."""
+
+    __tablename__ = "banned_users"
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    banned_by: Mapped[str] = mapped_column(String(64))
+    banned_at: Mapped[int] = mapped_column(Integer)

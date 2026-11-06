@@ -33,6 +33,7 @@ from app.models.updates import (
 )
 from app.utility._redis import get_redis_client
 from app.utility.auth import require_annotator_auth, require_jwe_auth
+from app.utility.bans import is_banned
 
 router = APIRouter(prefix="", tags=["messages"])
 
@@ -105,17 +106,14 @@ def _comment_response(row: CommentRow) -> CommentResponse:
 # Posting
 # ---------------------------------------------------------------------------
 
-@router.post("/updates", response_model=UpdatesResponse)
-async def write_user_updates(
-    updates: updatesModel,
-    user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
-    db: AsyncSession = Depends(get_db),
-):
-    """Write a user update for later annotation and retrieval."""
-    user_id = user.get("sub")
+async def _create_update(
+    db: AsyncSession, redis: Redis, user_id: str, updates: updatesModel
+) -> str:
+    """Insert the update row (plus its categories) and queue annotation.
+
+    Shared by the user and admin posting endpoints. Returns the new update_id.
+    """
     update_id = str(uuid4())
-    media = updates.media
 
     db.add(
         Update(
@@ -124,7 +122,7 @@ async def write_user_updates(
             nickname=updates.nickname,
             avatar=updates.avatar or "",
             text=updates.text,
-            media=media,
+            media=updates.media,
             hashtag=updates.hashtag if updates.hashtag else None,
             annotated=False,
             expires_at=int(time.time()) + expiration,
@@ -143,6 +141,30 @@ async def write_user_updates(
             await db.commit()
             raise
 
+    return update_id
+
+
+@router.post("/updates", response_model=UpdatesResponse)
+async def write_user_updates(
+    updates: updatesModel,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
+):
+    """Write a user update for later annotation and retrieval."""
+    user_id = user.get("sub")
+
+    # The passport check bounces banned accounts at sign-in, but a token issued
+    # before the ban is still valid for a while: refuse their posts too, so
+    # banned accounts can never make one.
+    if await is_banned(user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account banned",
+        )
+
+    update_id = await _create_update(db, redis, user_id, updates)
+
     return UpdatesResponse(
         update_id=update_id,
         user_id=user_id,
@@ -150,7 +172,7 @@ async def write_user_updates(
         avatar=updates.avatar or "",
         text=updates.text,
         expires=expiration,
-        media=media,
+        media=updates.media,
         annotated=False,
     )
 
@@ -374,32 +396,6 @@ async def get_updates(
     return [_feed_doc(row, grouped.get(row.update_id, [])) for row in rows]
 
 
-@router.post("/get_update")
-async def get_update(
-    request: RequestUpdate,
-    user: dict = Depends(require_jwe_auth),
-    db: AsyncSession = Depends(get_db),
-):
-    """Fetch a single live update by id.
-
-    Reposts carry only the id of the post they quote, so a client that doesn't
-    have it cached resolves it here. The document is the same shape the feed
-    returns; expired or missing posts are a 404.
-    """
-    now = int(time.time())
-    result = await db.execute(
-        select(Update).where(Update.update_id == request.update_id, _live(now))
-    )
-    row = result.scalar_one_or_none()
-    if row is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Update not found or expired",
-        )
-    grouped = await _categories_for(db, [row.update_id])
-    return _feed_doc(row, grouped.get(row.update_id, []))
-
-
 # ---------------------------------------------------------------------------
 # Comments
 # ---------------------------------------------------------------------------
@@ -615,3 +611,30 @@ async def report_post(
         await db.rollback()
 
     return {"update_id": Post.update_id, "reported": True}
+
+
+@router.post("/get_update")
+async def get_update(
+    request: RequestUpdate,
+    user: dict = Depends(require_jwe_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetch a single live update by id.
+
+    Reposts carry only the id of the post they quote, so a client that doesn't
+    have it cached resolves it here. The document is the same shape the feed
+    returns; expired or missing posts are a 404.
+    """
+    now = int(time.time())
+    result = await db.execute(
+        select(Update).where(Update.update_id == request.update_id, _live(now))
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Update not found or expired",
+        )
+    grouped = await _categories_for(db, [row.update_id])
+    return _feed_doc(row, grouped.get(row.update_id, []))
+

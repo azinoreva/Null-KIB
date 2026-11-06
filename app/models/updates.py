@@ -194,6 +194,8 @@ class Flag(BaseModel):
     intensity_percent: int = Field(ge=0, le=100)
     context: ContentContext
 
+class RequestUpdate(BaseModel):
+    update_id: str = Field(..., max_length=40, description="The id of the update to fetch")
 
 
 class SentAnnotations(BaseModel):
@@ -227,10 +229,6 @@ class RequestUpdates(BaseModel):
     hashtags: Optional[List[Annotated[str, Field(max_length=20)]]] = Field(None, max_length = 10)
     before: Optional[int] = Field(default=0, description="Seq cursor: return updates with seq strictly below this value. 0 (the default) starts from the newest page.", ge=0)
     limit: int = Field(default=20, le=500)
-
-
-class RequestUpdate(BaseModel):
-    update_id: str = Field(..., max_length=40, description="The id of the update to fetch")
 
 
 # Return a list of hashtags that are available or trending.

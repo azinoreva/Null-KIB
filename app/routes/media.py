@@ -400,11 +400,14 @@ class MediaQuotaState(Base):
     last_issued_at: Mapped[int] = mapped_column(Integer, default=0)
 
 async def _advance_quota_counter(db: AsyncSession, user_id: str):
-    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
     from sqlalchemy.dialects.postgresql import insert as pg_insert
-    from app.database.db import engine
-    insert_fn = sqlite_insert if engine.dialect.name == "sqlite" else pg_insert
-    stmt = insert_fn(MediaQuotaState).values(server_id=settings.server_id, user_id=user_id, issued_count=0, blocked_until=0, last_issued_at=0).on_conflict_do_nothing(index_elements=["server_id", "user_id"])
+    stmt = pg_insert(MediaQuotaState).values(
+        server_id=settings.server_id,
+        user_id=user_id,
+        issued_count=0,
+        blocked_until=0,
+        last_issued_at=0,
+    ).on_conflict_do_nothing(index_elements=["server_id", "user_id"])
     await db.execute(stmt)
     state = (await db.execute(select(MediaQuotaState).where(MediaQuotaState.server_id == settings.server_id, MediaQuotaState.user_id == user_id).with_for_update())).scalar_one()
     now = int(time.time())

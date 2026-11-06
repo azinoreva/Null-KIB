@@ -89,7 +89,6 @@ rules = {
     # ── Updates feed: per-user keyed ─────────────────────────────────
     "/api/updates":                                         "10-1_30-5_60-15",
     "/api/get_updates":                                     "30-1_100-5",
-    "/api/get_update":                                      "30-1_100-5",
     "/api/check_comments":                                  "30-1_100-5",
     "/api/check_update_progress":                           "30-1_100-5",
     "/api/mark_update_read":                                "30-1_100-5",
@@ -138,6 +137,7 @@ rules = {
 
     # ── Admin: per-user keyed ───────────────────────────────────────
     "/api/admin/presence/count":                            "30-1_100-5",
+    "/api/get_update":                                      "30-1_100-5",
 
     # ── Server-to-server federation ────────────────────────────────────
     # Public directory, unauthenticated, so IP+UA keyed and shared across

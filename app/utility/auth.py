@@ -220,6 +220,45 @@ async def require_jwe_auth(
     return payload
 
 
+# ---------------------------------------------------------------------------
+# Admin access tokens
+# ---------------------------------------------------------------------------
+
+def create_admin_token(
+    admin_username: str,
+    expires_minutes: int | None = None,
+) -> str:
+    exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
+    secret = _get_jws_secret()
+    payload: dict[str, Any] = {
+        "sub": admin_username,
+        "iat": int(time.time()),
+        "exp": int(time.time()) + (exp_minutes * 60),
+        "type": "admin",
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+async def require_admin_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> dict[str, Any]:
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    token = credentials.credentials.strip()
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+
+    payload = await _decode_jws(token)
+    if payload.get("type") != "admin":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
+    if not payload.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
+
+    request.state.user_id = payload.get("sub")
+    return payload
+
+
 async def require_annotator_auth(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
@@ -250,6 +289,7 @@ def create_refresh_token(
     jti: str | None = None,
     refresh_id: str | None = None,
     expires_minutes: int | None = None,
+    session_type: str = "access",
 ) -> str:
     """Mint a refresh token.
 
@@ -258,6 +298,9 @@ def create_refresh_token(
     reuse check in rotate_refresh_token has something to match on.
     refresh_id identifies this specific token's row in Redis, which is what
     rotation consumes and reuse detection looks for.
+    session_type records what kind of session this refresh belongs to
+    ("access" for users, "admin" for admins) so rotation mints a matching
+    access token.
     """
     exp_minutes = expires_minutes if expires_minutes is not None else REFRESH_TTL_SECONDS // 60
     secret = _get_jws_secret()
@@ -268,6 +311,7 @@ def create_refresh_token(
         "iat": int(time.time()),
         "exp": int(time.time()) + (exp_minutes * 60),
         "type": "refresh_token",
+        "stype": session_type,
     }
     return jwt.encode(payload, secret, algorithm="HS256")
 
@@ -277,11 +321,16 @@ async def issue_session(
     jti: str | None = None,
     access_expires_minutes: int | None = None,
     refresh_expires_minutes: int | None = None,
+    session_type: str = "access",
 ) -> dict[str, str]:
     """
     Call this once a caller has been proven to own [user_id] (password, passport
     or invitation). Mints the access+refresh pair and writes the refresh row so
     rotation and reuse detection have something to work with.
+
+    session_type selects the kind of access token: "access" for users,
+    "admin" for the admin console. The refresh token carries it (claim
+    `stype`) so rotate_refresh_token reissues the same kind.
 
     Returns the pair plus the session jti they share.
     """
@@ -300,19 +349,31 @@ async def issue_session(
         ex=refresh_ttl,
     )
 
-    return {
-        "access_token": create_access_token(
+    # An admin session returns an admin-typed access token; regular users
+    # keep the user-typed one.
+    if session_type == "admin":
+        access_token = create_admin_token(user_id, access_expires_minutes)
+    else:
+        access_token = create_access_token(
             user_id, session_jti, access_expires_minutes
-        ),
+        )
+
+    return {
+        "access_token": access_token,
         "refresh_token": create_refresh_token(
-            user_id, session_jti, refresh_id, refresh_expires_minutes
+            user_id, session_jti, refresh_id, refresh_expires_minutes, session_type
         ),
         "jti": session_jti,
     }
 
 
-async def verify_refresh_token_value(token: str) -> dict[str, Any]:
-    token = token.strip()
+async def verify_refresh_token(
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> dict[str, Any]:
+    """FastAPI dependency: returns the refresh payload. Does NOT rotate."""
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    token = credentials.credentials.strip()
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
 
@@ -325,22 +386,7 @@ async def verify_refresh_token_value(token: str) -> dict[str, Any]:
     return payload
 
 
-async def verify_refresh_token(
-    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
-) -> dict[str, Any]:
-    """FastAPI dependency: returns the refresh payload. Does NOT rotate."""
-    if not credentials or not credentials.credentials:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
-    if not credentials.credentials.strip():
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
-    return await verify_refresh_token_value(credentials.credentials)
-
-
-async def rotate_refresh_token(
-    payload: dict[str, Any],
-    access_expires_minutes: int | None = None,
-    refresh_expires_minutes: int | None = None,
-) -> dict[str, str]:
+async def rotate_refresh_token(payload: dict[str, Any]) -> dict[str, str]:
     """
     Call this inside the refresh endpoint after verify_refresh_token.
     Returns a fresh access+refresh pair, or raises 401.
@@ -361,10 +407,7 @@ async def rotate_refresh_token(
 
     await _redis.delete(_refresh_key(refresh_id))
     return await issue_session(
-        payload["sub"],
-        jti,
-        access_expires_minutes=access_expires_minutes,
-        refresh_expires_minutes=refresh_expires_minutes,
+        payload["sub"], jti, session_type=payload.get("stype", "access")
     )
 
 
@@ -488,3 +531,4 @@ async def decrypt_token(token: str, password: str) -> dict:
 
     except Exception:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+
