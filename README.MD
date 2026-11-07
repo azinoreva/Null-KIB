@@ -669,7 +669,27 @@ Offsets shift as new posts arrive, so a client paging a live feed can see a repe
 the client to resolve a reposted post that isn't in its local cache. Missing or expired posts are a
 404.
 
-### 10.3 Comments
+### 10.3 Deleting — `POST /api/delete_update`
+
+```json
+{ "update_id": "…" }
+```
+
+A post can be removed before its expiry by **its author or an admin**. The author is fixed at post
+time and compared against the token subject, so the author id is never exposed to callers.
+
+| Outcome | Status |
+|---|---|
+| Post missing or expired | 404 |
+| User token, caller is not the author | 403 |
+| Deleted (author, or admin token) | 200 `{"update_id": "…", "deleted": true}` |
+
+The route takes either an access token or an admin token. The row is deleted in one statement; its
+categories, comments, views and reports go with it through `ON DELETE CASCADE`. If the post was
+still in the annotator queue, its stream entries are dropped so no annotator labels a post that no
+longer exists. Deletion is rate-limited like posting (§14.2).
+
+### 10.4 Comments
 
 | Route | Behaviour |
 |---|---|
@@ -680,12 +700,12 @@ the client to resolve a reposted post that isn't in its local cache. Missing or 
 Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "text" }`. Responses include
 `comment_id`, `user_id`, `reply_to` and `at_user`, so replies keep their parent.
 
-### 10.4 Progress and interaction
+### 10.5 Progress and interaction
 
 - `POST /api/check_update_progress?update_id=…` → `{views, likes, follows, dislikes}`. **404 until the post is annotated.**
 - `POST /api/mark_update_read` with `{update_id, like?, follow?, dislike?, unfollow?}`. A view counts **once per user per update** (the composite primary key on `update_views` is the guard); counters change with atomic `col = col + 1` updates. `unfollow` is accepted but has no effect. Likes, follows and dislikes are **not** deduplicated.
 
-### 10.5 Annotator routes
+### 10.6 Annotator routes
 
 | Route | Purpose |
 |---|---|
@@ -772,7 +792,9 @@ server boots normally.
 
 ## 12. Admin
 
-Admins can **view, not act**. There is no kick, ban or delete. Blocking is configured through the environment.
+Admins can **view, not moderate by exception**: the one acting route is
+`POST /api/delete_update`, which an admin token can call against any post. There is no kick, ban or
+content edit. Blocking is configured through the environment.
 
 | Route | Auth | Purpose |
 |---|---|---|
@@ -802,6 +824,7 @@ All paths are under `/api` unless noted. "Rule" is the key in `app/rules.py`.
 | `POST` | `/updates` | user | Publish an update |
 | `POST` | `/get_updates` | user | Feed query |
 | `POST` | `/get_update` | user | Single update by id |
+| `POST` | `/delete_update` | user or admin | Delete an update (author, or admin for any post) |
 | `POST` | `/comment_to_post` | user | Comment |
 | `POST` | `/comment_to_comment` | user | Reply |
 | `POST` | `/check_comments?update_id=` | user | Read comments |

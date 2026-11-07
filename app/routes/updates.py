@@ -26,13 +26,18 @@ from app.models.updates import (
     RequestUpdate,
     RequestUpdates,
     SentAnnotations,
+    DeleteUpdate,
     UpdateProgress,
     UpdatesResponse,
     updatesModel,
     ReportPost
 )
 from app.utility._redis import get_redis_client
-from app.utility.auth import require_annotator_auth, require_jwe_auth
+from app.utility.auth import (
+    require_annotator_auth,
+    require_jwe_auth,
+    require_user_or_admin_auth,
+)
 from app.utility.bans import is_banned
 
 router = APIRouter(prefix="", tags=["messages"])
@@ -175,6 +180,67 @@ async def write_user_updates(
         media=updates.media,
         annotated=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Deleting
+# ---------------------------------------------------------------------------
+
+@router.post("/delete_update")
+async def delete_update(
+    payload: DeleteUpdate,
+    caller: dict = Depends(require_user_or_admin_auth),
+    redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete an update: by its author, or by an admin.
+
+    A user token may only delete the caller's own post (403 otherwise); an
+    admin token may delete any post. Children (categories, comments, views,
+    reports) go with the row through ON DELETE CASCADE. If the post was still
+    waiting in the annotator queue, its stream entries are removed so no
+    annotator labels a dead post.
+    """
+    is_admin = caller.get("type") == "admin"
+    caller_id = caller.get("sub")
+    now = int(time.time())
+
+    result = await db.execute(
+        select(Update.user_id).where(
+            Update.update_id == payload.update_id, _live(now)
+        )
+    )
+    row = result.first()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired"
+        )
+    if not is_admin and row.user_id != caller_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Not the author of this update"
+        )
+
+    await db.execute(
+        delete(Update).where(Update.update_id == payload.update_id)
+    )
+    await db.commit()
+
+    # Best effort: drop any queue entries still pointing at the deleted post.
+    # The SSE loop already acks-and-deletes entries whose row is gone, so a
+    # failure here only adds one harmless no-op cycle for the annotator.
+    try:
+        entries = await redis.xrange(ANNOTATOR_STREAM_KEY, min="-", max="+")
+        dead = [
+            entry_id
+            for entry_id, fields in entries
+            if fields.get("update_id") == payload.update_id
+        ]
+        if dead:
+            await redis.xdel(ANNOTATOR_STREAM_KEY, *dead)
+    except Exception:
+        pass
+
+    return {"update_id": payload.update_id, "deleted": True}
 
 
 # ---------------------------------------------------------------------------

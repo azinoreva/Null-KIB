@@ -220,6 +220,37 @@ async def require_jwe_auth(
     return payload
 
 
+async def verify_user_or_admin_token(token: str) -> dict[str, Any]:
+    """Accept either an access token or an admin token, nothing else."""
+    payload = await _decode_jws(token)
+    token_type = payload.get("type")
+    if token_type not in ("access", "admin"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
+    if not payload.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
+    # Admin tokens carry no jti and are not part of a revocable session, so
+    # the blocklist check only applies to access tokens.
+    if token_type == "access":
+        if not payload.get("jti"):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
+        await _ensure_session_not_blocked(payload)
+    return payload
+
+
+async def require_user_or_admin_auth(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> dict[str, Any]:
+    if not credentials or not credentials.credentials:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    token = credentials.credentials.strip()
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    payload = await verify_user_or_admin_token(token)
+    request.state.user_id = payload.get("sub")
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # Admin access tokens
 # ---------------------------------------------------------------------------

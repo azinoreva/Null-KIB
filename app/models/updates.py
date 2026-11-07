@@ -209,6 +209,10 @@ class AcknowledgeUpdate(BaseModel):
     update_id: str = Field(..., max_length=40)
 
 
+class DeleteUpdate(BaseModel):
+    update_id: str = Field(..., max_length=40, description="The id of the update to delete")
+
+
 # So updates are public, private updates are simply messages sent to everyone on
 # updates list while global updates are not encrypted
 

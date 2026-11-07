@@ -88,6 +88,9 @@ rules = {
 
     # ── Updates feed: per-user keyed ─────────────────────────────────
     "/api/updates":                                         "10-1_30-5_60-15",
+    # Destructive, but it only ever removes the caller's own post, so it
+    # cannot lock anyone else out; still tighter than posting.
+    "/api/delete_update":                                   "10-1_30-5_60-15",
     "/api/get_updates":                                     "30-1_100-5",
     "/api/check_comments":                                  "30-1_100-5",
     "/api/check_update_progress":                           "30-1_100-5",
