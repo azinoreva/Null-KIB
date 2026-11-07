@@ -141,6 +141,10 @@ rules = {
     # ── Admin: per-user keyed ───────────────────────────────────────
     "/api/admin/presence/count":                            "30-1_100-5",
     "/api/get_update":                                      "30-1_100-5",
+    # Minting an invite pin is like signing an invitation: tightly bounded.
+    "/api/admin/invite-pin":                                "5-1_10-5_20-15",
+    "/api/admin/invite-pins":                               "30-1_100-5",
+    "/api/admin/invite-pin-revoke":                         "10-1_30-5_60-15",
 
     # ── Server-to-server federation ────────────────────────────────────
     # Public directory, unauthenticated, so IP+UA keyed and shared across

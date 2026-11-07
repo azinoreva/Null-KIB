@@ -14,8 +14,11 @@
 #   - ban/unban accounts: the ban is written to the DB (durable record) and
 #     mirrored into a Redis set that server-entry bounces against
 #     (see app.utility.bans)
-import os, hmac
-from typing import Optional
+#   - create/revoke invite pins for private servers (permanent or single-use;
+#     see app.utility.invite_pins). The plaintext pin leaves the server
+#     exactly once, in the create response.
+import os, hmac, time
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, status, Depends
 from pydantic import BaseModel, Field
@@ -24,6 +27,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.db import get_db
+from app.database.models import InvitePin as InvitePinRow
 from app.database.models import ReportPost as ReportPostRow
 from app.database.models import Update, UpdateCategory
 from app.models.updates import UpdatesResponse, updatesModel
@@ -38,6 +42,7 @@ from app.utility.auth import (
     verify_refresh_token,
 )
 from app.utility.bans import ban_user, list_bans, unban_user
+from app.utility.invite_pins import create_pin, list_pins, revoke_pin
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
@@ -63,6 +68,25 @@ class BanRequest(BaseModel):
 
 class UnbanRequest(BaseModel):
     user_id: str = Field(..., max_length=36, description="The account to unban")
+
+
+class InvitePinRequest(BaseModel):
+    kind: Literal["permanent", "single_use"]
+    pin: Optional[str] = Field(
+        None,
+        max_length=64,
+        description="Optional: your own 8-character alphanumeric pin. Leave out to have one generated.",
+    )
+    expires_in: Optional[int] = Field(
+        None,
+        ge=60,
+        le=60 * 60 * 24 * 365,
+        description="Seconds until the pin stops working. Omit for a pin that lives until replaced or revoked.",
+    )
+
+
+class InvitePinRevokeRequest(BaseModel):
+    pin_id: str = Field(..., max_length=36, description="The pin to revoke")
 
 
 def check_password_and_username(password: str, username: str) -> bool:
@@ -255,6 +279,86 @@ async def ban_list_endpoint(
             for row in rows
         ],
     }
+
+
+@router.post("/invite-pin")
+async def create_invite_pin(
+    payload: InvitePinRequest,
+    admin: dict = Depends(require_admin_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Mint an invite pin for a private server (see app.utility.invite_pins).
+
+    kind "permanent": the standing pin. Creating a new one quietly revokes
+    the previous one, so at most one is live at a time.
+    kind "single_use": one redemption, then dead; expires_in (optional, in
+    seconds, >= 60) adds a TTL.
+
+    The plaintext pin is returned here and nowhere else — the DB stores only
+    its SHA-256 hash, so this response is the only chance to hand it out.
+    """
+    try:
+        row, plaintext = await create_pin(
+            db,
+            payload.kind,
+            created_by=admin.get("sub", "admin"),
+            pin=payload.pin,
+            expires_in=payload.expires_in,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        )
+    return {
+        "pin_id": row.pin_id,
+        "pin": plaintext,
+        "kind": row.kind,
+        "created_at": row.created_at,
+        "expires_at": row.expires_at,
+    }
+
+
+@router.get("/invite-pins")
+async def invite_pin_list_endpoint(
+    limit: int = Query(100, ge=1, le=500),
+    admin: dict = Depends(require_admin_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Every pin on file, newest first. Only metadata: the pin itself never
+    travels again after creation."""
+    rows = await list_pins(db, limit)
+    return {
+        "count": len(rows),
+        "pins": [
+            {
+                "pin_id": row.pin_id,
+                "kind": row.kind,
+                "created_by": row.created_by,
+                "created_at": row.created_at,
+                "expires_at": row.expires_at,
+                "used_by": row.used_by,
+                "used_at": row.used_at,
+                "revoked": row.revoked,
+            }
+            for row in rows
+        ],
+    }
+
+
+@router.post("/invite-pin-revoke")
+async def revoke_invite_pin(
+    payload: InvitePinRevokeRequest,
+    admin: dict = Depends(require_admin_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    """Kill a pin by id, in case it leaked or the invite was cancelled."""
+    removed = await revoke_pin(db, payload.pin_id)
+    if not removed:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No live pin with that pin_id",
+        )
+    return {"pin_id": payload.pin_id, "revoked": True}
 
 
 @router.get("/presence/count")

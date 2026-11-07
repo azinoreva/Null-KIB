@@ -176,3 +176,28 @@ class BannedUser(Base):
     reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
     banned_by: Mapped[str] = mapped_column(String(64))
     banned_at: Mapped[int] = mapped_column(Integer)
+
+
+class InvitePin(Base):
+    """Invite pins: what lets a new account through server-entry on a private
+    server (checked in app.utility.invite_pins, validated by /auth/server-entry).
+
+    Two kinds:
+      - "permanent": the standing invite. Creating a new one revokes the old,
+        so "until changed" means at most one is live at a time.
+      - "single_use": one redemption, then dead. Optionally expires.
+
+    Only the SHA-256 hash of the 8-character alphanumeric pin is stored, so a
+    database dump never hands out a working pin."""
+
+    __tablename__ = "invite_pins"
+
+    pin_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    pin_hash: Mapped[str] = mapped_column(String(64), index=True)
+    kind: Mapped[str] = mapped_column(String(20))  # "permanent" | "single_use"
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    used_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    used_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")

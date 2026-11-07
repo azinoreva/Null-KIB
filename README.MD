@@ -160,7 +160,7 @@ scripts/                  Key generation and the bot/load harness
 
 ### 4.1 SQL (durable)
 
-Six tables, created **only by Alembic**.
+The tables, created by Alembic in production (`init_db.create_all` also patches the schema at startup).
 
 | Table | Holds | Key columns / indexes |
 |---|---|---|
@@ -170,6 +170,9 @@ Six tables, created **only by Alembic**.
 | `updates` | Public posts, their annotation, **and** their four counters (views, likes, follows, dislikes) | PK `seq`, unique `update_id`, indexes on `(annotated, seq)`, `(annotated, category, seq)`, `(annotated, hashtag, seq)`, `(user_id, seq)`, `expires_at` |
 | `comments` | Comments and replies | PK `seq`, unique `comment_id`, FK `update_id` → `updates` **CASCADE** |
 | `update_views` | "This user has viewed this update" markers | Composite PK `(update_id, user_id)`, FK **CASCADE** |
+| `banned_users` | The durable ban list (Redis mirrors the user_ids) | PK `user_id` |
+| `reported_posts` | One report per (post, reporter); user-submitted, waiting for admin review | Composite PK `(update_id, reporter)`, FK `update_id` **CASCADE** |
+| `invite_pins` | Hashed invite pins for private servers (permanent or single-use) | PK `pin_id`, index `pin_hash`; only the SHA-256 of each pin is stored |
 
 **Why `body_id` is server-generated:** the client-supplied `messageId` is only unique per
 sender. Using it as a shared key would let one sender overwrite another's message body.
@@ -439,8 +442,24 @@ annotator tokens are rejected immediately.
 
 ### 7.3 Invitations
 
-`SERVER_TYPE=private` requires `invite_pin` on server entry. See the
-[known gaps](#19-security-notes-and-known-gaps): at present only its *presence* is checked.
+`SERVER_TYPE=private` requires `invite_pin` on server entry. The pin is an 8-character
+alphanumeric string generated with nanoid (or chosen by the admin), stored **hashed**
+(SHA-256) in the `invite_pins` table, and validated against the database — not merely
+claimed ([gaps](#19-security-notes-and-known-gaps)).
+
+| Kind | Behaviour |
+|---|---|
+| `permanent` | The standing pin. Creating a new one revokes the previous, so at most one is live ("until changed"). |
+| `single_use` | One redemption (one new account), recording who used it and when. Optional TTL in seconds. |
+
+Admins mint pins (see [Admin](#12-admin)). `server-entry` checks the pin **after** the rate
+limiter, so guessing is capped by that budget too, and a wrong pin is reported as one generic
+403 — the response never distinguishes "wrong", "already used", "expired" or "revoked" (the
+reasons go to the log only). Single-use redemption is guarded inside one `UPDATE`
+(`used_at IS NULL`), so two entrants racing the same pin can never both be admitted.
+
+There is also a separate per-account invitation-token flow (`INVITATION_JWS_KEY`, single-use
+JWS + Redis row) used where an invite must name the invited user's `user_id` in advance.
 
 ---
 
@@ -792,14 +811,17 @@ server boots normally.
 
 ## 12. Admin
 
-Admins can **view, not moderate by exception**: the one acting route is
-`POST /api/delete_update`, which an admin token can call against any post. There is no kick, ban or
+Admins can **view, moderate posts, and manage the gate for private servers**. The acting routes
+are `POST /api/delete_update` (any post) and the invite-pin routes below. There is no kick or
 content edit. Blocking is configured through the environment.
 
 | Route | Auth | Purpose |
 |---|---|---|
 | `POST /api/admin/admin_login` | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | Returns `{access_token, expires}`. Compared in constant time. Tokens are `type=admin`, valid for `JWE_EXP_MINUTES`, not refreshable. |
 | `GET /api/admin/presence/count` | Admin token | `{"online": n}`, the number of live presence leases |
+| `POST /api/admin/invite-pin` | Admin token | Mint an invite pin: `{kind: "permanent"\|"single_use", pin?, expires_in?}`. The plaintext pin is returned **here and nowhere else** — only its SHA-256 hash is stored. |
+| `GET /api/admin/invite-pins` | Admin token | Pin metadata, newest first (never the pin itself) |
+| `POST /api/admin/invite-pin-revoke` | Admin token | Kill a pin by `pin_id` (leaked or cancelled invite) |
 
 Admin tokens are rejected by user routes, and user tokens are rejected by admin routes.
 
@@ -836,6 +858,9 @@ All paths are under `/api` unless noted. "Rule" is the key in `app/rules.py`.
 | `POST` | `/updates/ack`, `/annotation` | annotator | Queue ack, labels |
 | `POST` | `/admin/admin_login` | admin credentials | Admin token |
 | `GET` | `/admin/presence/count` | admin | Online count |
+| `POST` | `/admin/invite-pin` | admin | Mint an invite pin (permanent or single-use) |
+| `GET` | `/admin/invite-pins` | admin | Pin metadata list |
+| `POST` | `/admin/invite-pin-revoke` | admin | Revoke a pin by id |
 | `GET` | `/federation/servers` | none | Public peer list |
 | `POST` | `/federation/messages` | signed envelope | Inbound federated message |
 | `WS` | `/federation/ws` | signed first frame | Inbound federated frames |
@@ -1015,7 +1040,7 @@ These are properties of the code today, listed so they are fixed deliberately ra
 | 1 | **Rate limiter runs before auth**, so limits are keyed by IP+UA, never by user | Users behind one NAT share a budget; a single user rotating UAs/IPs gets more | Apply user-keyed limits as a route dependency, or decode the token in the middleware |
 | 2 | **`X-Forwarded-For` is trusted** unconditionally | Any client can spoof its IP and dodge IP limits | Trust it only from known proxies |
 | 3 | **`rules.py` keys do not match the real auth routes.** Rules exist for `/api/server-entry`, `/api/auth/challenge`, `/api/auth/verify`; the routes are `/api/auth/server-entry` and `/api/auth/server-challenge`. Many other rules (sign-in, create-user, account, connections, …) name routes that are not mounted | The two sign-in routes get no middleware limit (server-entry still has its in-route limiter) | Correct the keys; delete stale rules |
-| 4 | **Private-server mode is not enforced.** `SERVER_TYPE=private` only checks that `invite_pin` is present, not that it is valid | Anyone can join a "private" server with any string | Implement the pin check against stored invitations |
+| 4 | ~~**Private-server mode is not enforced.**~~ **Fixed.** `SERVER_TYPE=private` now validates `invite_pin` against the hashed pins in `invite_pins` (permanent or single-use, see §7.3). The original TODO's server-capacity check remains unimplemented | — | Track capacity elsewhere if needed |
 | 5 | **CORS** allows every origin, with credentials | Over-broad for a browser-facing API | Restrict `allow_origins` |
 | 6 | **`receive_media` has no ownership check** and signs the client-supplied `size` | Any signed-in user holding a `file_id` can get a download URL | Track media in a table (owner, allowed recipients) |
 | 7 | **Likes, follows, dislikes are not deduplicated** | Counters can be inflated by repeating the call | Add a per-user interaction table |

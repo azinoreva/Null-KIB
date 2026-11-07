@@ -8,12 +8,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database.db import get_db
 from app.utility._redis import get_redis_client
 from app.log import logger
 from app.utility.auth import issue_session, verify_passport
 from app.utility.bans import is_banned
 from app.utility.config import settings
+from app.utility.invite_pins import consume_pin
 from app.utility.limiter import allow_server_entry, get_client_ip
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
@@ -68,8 +71,10 @@ async def server_entry(
     passport: Passport,
     request: Request,
     redis: Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
-    # TODO: check invite_pin against redis and check server capacity.
+    # On a private server the pin must be presented. It is validated below,
+    # after the rate limit, so guessing pins is capped by that limiter too.
 
     if settings.server_type == "private" and passport.invite_pin is None:
         logger.warning(
@@ -127,6 +132,20 @@ async def server_entry(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many authentication attempts. Try again later.",
         )
+
+    # The invite pin is checked after the rate limiter, so guessing pins is
+    # capped by that budget as well. The response never says why a pin is
+    # dead: one generic 403 leaves an attacker guessing between "wrong",
+    # "already used", "expired" and "revoked".
+    if settings.server_type == "private":
+        outcome = await consume_pin(db, passport.invite_pin or "", user_id)
+        if outcome != "ok":
+            logger.warning(
+                "Server entry rejected request_id=%s reason=invite_pin_rejected outcome=%s",
+                getattr(request.state, "request_id", "unknown"),
+                outcome,
+            )
+            raise HTTPException(status_code=403, detail="Invalid invite pin")
 
     challenge_id = b64u_encode(secrets.token_bytes(32))
     challenge = secrets.token_bytes(32)
