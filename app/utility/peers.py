@@ -1,51 +1,53 @@
+"""
+Peer addressing and the websocket link pool.
 
+The routing table is the SQL `peers` table now, and rows land there one of two
+ways: an inbound or outbound *link handshake* pins the other server's id, URL
+and public key (`pin_peer`), or an operator seeds the table directly. There is
+no directory refresh loop any more — the coordinator introduces peers instead.
+
+Socket bookkeeping: one `_PeerSocket` per live link, a local idle clock on
+each, and a sweeper that closes links after quiet periods. Neither side
+pings, so the sweeper is the only thing that ends a link that stopped
+carrying traffic.
+"""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import inspect
 import os
-import secrets
 from time import monotonic, time
 from typing import Optional
 from uuid import uuid4
 
-import httpx
-from pydantic import ValidationError
 from redis.asyncio import Redis
-from sqlalchemy import insert, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
 from websockets.asyncio.client import connect as ws_connect
 
 from app.database.db import SessionLocal
 from app.database.models import Peer
 from app.log import logger
-from app.models.federation import FederationEnvelope, PeerServer
+from app.models.federation import PeerServer
 from app.utility.config import settings
-from app.utility.federation_crypto import federation_public_key_b64
-
-REST_WINDOW_KEY = "s2s:rest:{server_id}"
-WS_CLAIM_KEY = "s2s:ws:{server_id}"
+from app.utility.link_keys import link_public_key_b64
 
 # Distinguishes this process from its siblings. Several uvicorn workers can
-# share one Redis, and the claim below is only meaningful per process.
+# share one Redis, so per-worker claims must not collide.
 WORKER_ID = f"{os.getpid()}-{uuid4().hex[:8]}"
 
-_client: Optional[httpx.AsyncClient] = None
+# A dialing peer's inbound frames land here. The route module registers a
+# handler at startup (main.py) instead of peers importing routes, which
+# would be circular. Signature: async (raw_text, peer_server_id) -> None.
+_inbound_handler = None
+
+PEER_CACHE_TTL_SECONDS = 60
+PEER_CACHE_MAX_ENTRIES = 1024
+_peer_cache: dict[str, tuple[float, Optional[PeerServer]]] = {}
+
 _sockets: dict[str, "_PeerSocket"] = {}
 _locks: dict[str, asyncio.Lock] = {}
 _sweeper: Optional[asyncio.Task] = None
-_refresher: Optional[asyncio.Task] = None
-
-
-def _http() -> httpx.AsyncClient:
-    global _client
-    if _client is None or _client.is_closed:
-        _client = httpx.AsyncClient(
-            timeout=settings.directory_timeout_seconds,
-            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
-        )
-    return _client
 
 
 def _lock_for(server_id: str) -> asyncio.Lock:
@@ -56,30 +58,12 @@ def _lock_for(server_id: str) -> asyncio.Lock:
 
 
 # ---------------------------------------------------------------------------
-# Directory cache (SQL `peers` table + a short in-process cache)
-#
-# Refresh is a merge, never a replace. A server missing from one response
-# keeps its row, because a directory outage must not empty the routing
-# table out from under messages that are already in flight.
-#
-# get_peer runs on every inbound envelope, so reads go through a 60s cache.
-# It is per worker; a refresh clears the refreshing worker's cache and the
-# others age out within the TTL. Misses are cached too, so a flood of unknown
-# sender ids cannot turn into one query per request.
+# Pinned peers (SQL + a short in-process cache)
 # ---------------------------------------------------------------------------
-
-PEER_CACHE_TTL_SECONDS = 60
-PEER_CACHE_MAX_ENTRIES = 1024
-_CHUNK = 500
-
-_peer_cache: dict[str, tuple[float, Optional[PeerServer]]] = {}
-_list_cache: Optional[tuple[float, list[PeerServer]]] = None
 
 
 def _invalidate_peer_cache() -> None:
-    global _list_cache
     _peer_cache.clear()
-    _list_cache = None
 
 
 def _row_to_peer(row: Peer) -> Optional[PeerServer]:
@@ -89,135 +73,13 @@ def _row_to_peer(row: Peer) -> Optional[PeerServer]:
             serverUrl=row.server_url,
             publicKey=row.public_key,
         )
-    except ValidationError as exc:
+    except Exception as exc:
         logger.warning("Stored peer %s is unusable: %s", row.server_id, exc)
         return None
 
 
-def _local_peer() -> Optional[PeerServer]:
-    """
-    This node's own entry, for peers that learn about us from us rather than
-    from the directory. None when we have not been told our own address, in
-    which case we are simply left out instead of published with a blank URL.
-    """
-    if not settings.server_public_url:
-        return None
-    return PeerServer(
-        serverId=settings.server_id,
-        serverUrl=settings.server_public_url,
-        publicKey=federation_public_key_b64(),
-    )
-
-
-async def _store_peers(peers: dict[str, PeerServer], now: int) -> None:
-    """Insert new peers and update known ones in a single transaction."""
-    ids = list(peers)
-    async with SessionLocal() as db:
-        for attempt in (1, 2):
-            try:
-                existing: set[str] = set()
-                for i in range(0, len(ids), _CHUNK):
-                    rows = await db.execute(
-                        select(Peer.server_id).where(Peer.server_id.in_(ids[i : i + _CHUNK]))
-                    )
-                    existing.update(server_id for (server_id,) in rows)
-
-                def values(peer: PeerServer) -> dict:
-                    return {
-                        "server_id": peer.serverId,
-                        "server_url": peer.serverUrl,
-                        "public_key": peer.publicKey,
-                        "last_seen": now,
-                    }
-
-                new = [values(p) for sid, p in peers.items() if sid not in existing]
-                known = [values(p) for sid, p in peers.items() if sid in existing]
-                if new:
-                    await db.execute(insert(Peer), new)
-                if known:
-                    await db.execute(update(Peer), known)  # bulk UPDATE by primary key
-                await db.commit()
-                return
-            except IntegrityError:
-                # Another worker inserted the same peer between our check and
-                # our insert. Retry once; the check will now see their rows.
-                await db.rollback()
-                if attempt == 2:
-                    raise
-
-
-async def refresh_directory(redis: Redis) -> int:
-    """
-    Pull the canonical list from the separate directory application and merge
-    it in. Returns how many entries were written. A failed fetch is logged
-    and swallowed: the previous cache is still good enough to route with.
-    `redis` is unused now and kept so callers do not change.
-    """
-    if not settings.directory_url:
-        return 0
-
-    try:
-        response = await _http().get(settings.directory_url)
-        response.raise_for_status()
-        body = response.json()
-    except Exception as exc:
-        logger.warning("Directory refresh failed, keeping cached peers: %s", exc)
-        return 0
-
-    # Tolerate both {"servers": [...]} and a bare [...] on the wire.
-    raw = body.get("servers", []) if isinstance(body, dict) else body
-    if not isinstance(raw, list):
-        logger.warning("Directory response had no server list, keeping cached peers")
-        return 0
-
-    peers: dict[str, PeerServer] = {}
-    for entry in raw:
-        try:
-            peer = PeerServer(**entry)
-        except (ValidationError, TypeError) as exc:
-            # One bad row should not cost us the rest of the directory.
-            logger.warning("Skipping malformed directory entry: %s", exc)
-            continue
-        peers[peer.serverId] = peer  # a duplicate id in one response: last wins
-
-    if not peers:
-        return 0
-
-    await _store_peers(peers, int(time()))
-    _invalidate_peer_cache()
-    logger.info("Directory refresh stored %d peer server(s)", len(peers))
-    return len(peers)
-
-
-async def start_directory_refresh_loop(redis: Redis) -> None:
-    """Fetch once at boot so routing works before the first message, then daily."""
-    await refresh_directory(redis)
-    interval = max(settings.directory_refresh_seconds, 60)
-
-    async def _loop() -> None:
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await refresh_directory(redis)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Directory refresh loop error: %s", exc)
-
-    global _refresher
-    _refresher = asyncio.create_task(_loop())
-
-
-async def stop_directory_refresh_loop() -> None:
-    global _refresher
-    if _refresher is not None:
-        _refresher.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await _refresher
-        _refresher = None
-
-
 async def get_peer(redis: Redis, server_id: str) -> Optional[PeerServer]:
+    """The pinned record for one server id, 60s cached per worker."""
     now = monotonic()
     cached = _peer_cache.get(server_id)
     if cached is not None and cached[0] > now:
@@ -235,81 +97,57 @@ async def get_peer(redis: Redis, server_id: str) -> Optional[PeerServer]:
 
 async def list_peers(redis: Redis) -> list[PeerServer]:
     """
-    Everything we know how to reach, including ourselves so a peer can verify
-    our signature after one call instead of needing a second round trip.
+    Everything we have pinned, plus ourselves so a peer can verify our
+    signature after one list call instead of a second round trip.
     """
-    global _list_cache
-    now = monotonic()
-    if _list_cache is not None and _list_cache[0] > now:
-        peers = list(_list_cache[1])
-    else:
-        async with SessionLocal() as db:
-            rows = (await db.execute(select(Peer))).scalars().all()
-        peers = [p for p in (_row_to_peer(row) for row in rows) if p is not None]
-        _list_cache = (now + PEER_CACHE_TTL_SECONDS, list(peers))
+    async with SessionLocal() as db:
+        rows = (await db.execute(select(Peer))).scalars().all()
+    peers = [p for p in (_row_to_peer(row) for row in rows) if p is not None]
 
-    if not any(peer.serverId == settings.server_id for peer in peers):
-        local = _local_peer()
-        if local is not None:
-            peers.append(local)
+    if not any(peer.serverId == settings.server_id for peer in peers) \
+            and settings.server_public_url:
+        peers.append(
+            PeerServer(
+                serverId=settings.server_id,
+                serverUrl=settings.server_public_url,
+                publicKey=link_public_key_b64(),
+            )
+        )
     return peers
 
 
-# ---------------------------------------------------------------------------
-# REST rate accounting (Redis, unchanged)
-#
-# A trailing 60s window kept as a zset, so the count is genuinely "in the last
-# minute" rather than "since the top of the clock minute".
-# ---------------------------------------------------------------------------
-
-
-async def record_rest_send(redis: Redis, server_id: str, now: float) -> int:
-    key = REST_WINDOW_KEY.format(server_id=server_id)
-    pipe = redis.pipeline()
-    pipe.zremrangebyscore(key, 0, now - settings.s2s_rest_window_seconds)
-    pipe.zadd(key, {secrets.token_hex(8): now})
-    pipe.expire(key, settings.s2s_rest_window_seconds * 2)
-    await pipe.execute()
-    return await redis.zcard(key)
-
-
-async def reset_rest_counter(redis: Redis, server_id: str) -> None:
+async def pin_peer(server_id: str, server_url: str, public_key: str) -> None:
     """
-    Called when a socket opens and when one dies.
-
-    Without the reset the count stays above the threshold and every later
-    message reopens a socket instead of ever falling back to REST.
+    Record (id, url, key) from a completed link handshake. A reconnect just
+    refreshes the row; key rotation is allowed because the rotation is what
+    the coordinator-token check proves, and a forged key then fails every
+    later envelope signature check anyway.
     """
-    await redis.delete(REST_WINDOW_KEY.format(server_id=server_id))
+    now = int(time())
+    async with SessionLocal() as db:
+        row = await db.get(Peer, server_id)
+        if row is None:
+            db.add(
+                Peer(
+                    server_id=server_id,
+                    server_url=server_url,
+                    public_key=public_key,
+                    last_seen=now,
+                )
+            )
+        else:
+            row.server_url = server_url
+            row.public_key = public_key
+            row.last_seen = now
+        await db.commit()
+    _invalidate_peer_cache()
+    logger.info("Pinned peer %s (url=%s)", server_id, server_url)
 
 
-# ---------------------------------------------------------------------------
-# Single-escalation claim (Redis, unchanged)
-#
-# The counter is global but the socket pool is per-process, so with several
-# uvicorn workers every worker would independently decide to escalate. The
-# NX claim means only one worker opens a link to a given peer. The TTL is
-# well past the idle timeout so a worker that dies mid-socket releases the
-# claim on its own instead of wedging the peer.
-# ---------------------------------------------------------------------------
-
-
-async def claim_escalation(redis: Redis, server_id: str) -> bool:
-    key = WS_CLAIM_KEY.format(server_id=server_id)
-    ttl = settings.s2s_ws_idle_seconds * 2
-    if await redis.set(key, WORKER_ID, nx=True, ex=ttl):
-        return True
-    if await redis.get(key) != WORKER_ID:
-        return False
-    # Ours already: refresh the lease so it cannot expire under a live socket.
-    await redis.expire(key, ttl)
-    return True
-
-
-async def release_escalation(redis: Redis, server_id: str) -> None:
-    key = WS_CLAIM_KEY.format(server_id=server_id)
-    if await redis.get(key) == WORKER_ID:
-        await redis.delete(key)
+def set_inbound_handler(handler) -> None:
+    """Wire up the frame pump for link sockets this process dialed."""
+    global _inbound_handler
+    _inbound_handler = handler
 
 
 # ---------------------------------------------------------------------------
@@ -353,12 +191,11 @@ def _to_ws_url(server_url: str, path: str) -> str:
 
 
 class _PeerSocket:
-    """One outbound link to one peer, with a local idle clock and no keepalive."""
+    """One link to one peer, with a local idle clock and no keepalive."""
 
-    def __init__(self, server_id: str, ws, redis: Redis):
+    def __init__(self, server_id: str, ws):
         self.server_id = server_id
         self.ws = ws
-        self.redis = redis
         self.last_activity = time()
         self.reader: Optional[asyncio.Task] = None
 
@@ -373,21 +210,36 @@ class _PeerSocket:
         return time() - self.last_activity
 
     async def send(self, body: str) -> None:
-        await self.ws.send(body)
+        # websockets client exposes `send`; a server-side ASGI socket exposes
+        # `send_text`. Sending must work through both.
+        if hasattr(self.ws, "send_text"):
+            await self.ws.send_text(body)
+        else:
+            await self.ws.send(body)
         self.touch()
 
     async def start_reader(self) -> None:
         """
-        The peer never speaks first, so this only exists to notice the socket
-        going away. Without it a half-open link looks healthy until the next
-        send trips over it.
+        Client-dialled links consume nothing themselves, so the reader's job
+        is exactly two-fold: hand inbound frames to the registered handler,
+        and notice the socket going away. Without it a half-open link looks
+        healthy until the next send trips over it. Server-side sockets do not
+        need it -- the route's receive loop is the reader.
         """
-        self.reader = asyncio.create_task(self._drain())
+        if self.reader is None:
+            self.reader = asyncio.create_task(self._drain())
 
     async def _drain(self) -> None:
+        handler = _inbound_handler
         try:
-            async for _ in self.ws:
-                pass
+            async for raw in self.ws:
+                if handler is not None and raw:
+                    try:
+                        await handler(str(raw), self.server_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Inbound frame from %s failed: %s", self.server_id, exc)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -405,86 +257,95 @@ class _PeerSocket:
             await self.ws.close()
         if _sockets.get(self.server_id) is self:
             _sockets.pop(self.server_id, None)
-        await release_escalation(self.redis, self.server_id)
 
 
-async def _open_socket(peer: PeerServer, redis: Redis) -> _PeerSocket:
-    if not await claim_escalation(redis, peer.serverId):
-        raise RuntimeError("another worker already escalated to this peer")
+async def open_link_socket(server_id: str, server_url: str, hello: str) -> _PeerSocket:
+    """
+    Dial a peer's federation websocket and authenticate it with the link-call
+    frame as the first message. Registers the socket as this process's link
+    to that peer and starts the frame pump before sending the hello, so the
+    peer's response is handled rather than lost. Returns the existing socket
+    when this process already holds an open one.
+    """
+    async with _lock_for(server_id):
+        existing = _sockets.get(server_id)
+        if existing is not None and existing.is_open:
+            return existing
 
-    url = _to_ws_url(peer.serverUrl, "/api/federation/ws")
-    ws = await ws_connect(
-        url,
-        open_timeout=settings.s2s_ws_connect_timeout,
-        **_ws_header_kwargs({"X-Federation-Sender": settings.server_id}),
-    )
-    socket = _PeerSocket(peer.serverId, ws, redis)
-    await socket.start_reader()
-    _sockets[peer.serverId] = socket
-    await reset_rest_counter(redis, peer.serverId)
-    logger.info("Escalated to websocket for peer %s", peer.serverId)
-    return socket
+        url = _to_ws_url(server_url, "/api/federation/ws")
+        ws = await ws_connect(
+            url,
+            open_timeout=settings.link_timeout_seconds,
+            **_ws_header_kwargs({"X-Federation-Sender": server_id}),
+        )
+        socket = _PeerSocket(server_id, ws)
+        await socket.start_reader()
+        _sockets[server_id] = socket
+        await socket.send(hello)
+        logger.info("Dialled websocket link to peer %s", server_id)
+        return socket
 
 
-async def _drop_socket(server_id: str, redis: Redis) -> None:
+async def attach_inbound_socket(server_id: str, ws) -> _PeerSocket:
+    """
+    Register the server-side end of a peer's dial as this process's link.
+    The route's receive loop reads frames; `reader` stays None here so the
+    sweeper does not double-consume.
+    """
+    async with _lock_for(server_id):
+        await _pop_socket(server_id)  # a fresh dial replaces any stale entry
+        socket = _PeerSocket(server_id, ws)
+        _sockets[server_id] = socket
+        socket.touch()
+        logger.info("Accepted inbound websocket link from peer %s", server_id)
+        return socket
+
+
+async def send_open(server_id: str, body: str) -> Optional[str]:
+    """
+    Send on an already-open link, if this process holds one. Returns the
+    transport name on success, None when there is no open link here (another
+    worker may hold it — callers queue and fall back).
+    """
+    socket = _sockets.get(server_id)
+    if socket is None:
+        return None
+    if not socket.is_open:
+        await drop_socket(server_id)
+        return None
+    try:
+        async with _lock_for(server_id):
+            await socket.send(body)
+        return "websocket"
+    except Exception as exc:
+        logger.warning("Websocket send to %s failed (%s); link dropped", server_id, exc)
+        await drop_socket(server_id)
+        return None
+
+
+async def await_open_socket(server_id: str, timeout: float) -> Optional[_PeerSocket]:
+    """Wait for a link to this peer to show up in this process's pool."""
+    deadline = time() + max(timeout, 0.5)
+    while time() < deadline:
+        socket = _sockets.get(server_id)
+        if socket is not None and socket.is_open:
+            return socket
+        if socket is not None and not socket.is_open:
+            await drop_socket(server_id)
+        await asyncio.sleep(0.25)
+    return None
+
+
+async def drop_socket(server_id: str) -> None:
     socket = _sockets.pop(server_id, None)
     if socket is not None:
         await socket.close()
 
 
-# ---------------------------------------------------------------------------
-# Send path
-# ---------------------------------------------------------------------------
-
-
-async def send_to_peer(peer: PeerServer, envelope: FederationEnvelope, redis: Redis) -> str:
-    """
-    Deliver one envelope to one peer, upgrading REST -> websocket on the way.
-
-    Returns the transport actually used so the caller can report it. Raises
-    if both transports fail, so the caller can record the failure rather than
-    silently dropping the message.
-    """
-    body = envelope.model_dump_json()
-
-    if settings.s2s_ws_enabled:
-        socket = _sockets.get(peer.serverId)
-        if socket is not None and socket.is_open:
-            try:
-                async with _lock_for(peer.serverId):
-                    await socket.send(body)
-                return "websocket"
-            except Exception as exc:
-                logger.warning("Websocket send to %s failed (%s), falling back", peer.serverId, exc)
-                await _drop_socket(peer.serverId, redis)
-                await reset_rest_counter(redis, peer.serverId)
-        elif socket is not None:
-            await _drop_socket(peer.serverId, redis)
-            await reset_rest_counter(redis, peer.serverId)
-
-    count = await record_rest_send(redis, peer.serverId, time())
-
-    if settings.s2s_ws_enabled and count > settings.s2s_rest_threshold:
-        try:
-            async with _lock_for(peer.serverId):
-                socket = await _open_socket(peer, redis)
-                await socket.send(body)
-            return "websocket"
-        except Exception as exc:
-            logger.warning("Could not escalate to %s (%s), using REST", peer.serverId, exc)
-            await _drop_socket(peer.serverId, redis)
-            # The counter is spent; the next messages go over REST until it
-            # refills, otherwise a peer that refuses websockets pins us at the
-            # threshold forever.
-            await reset_rest_counter(redis, peer.serverId)
-
-    response = await _http().post(
-        f"{peer.serverUrl.rstrip('/')}/api/federation/messages",
-        content=body,
-        headers={"Content-Type": "application/json"},
-    )
-    response.raise_for_status()
-    return "rest"
+async def _pop_socket(server_id: str) -> None:
+    socket = _sockets.pop(server_id, None)
+    if socket is not None:
+        await socket.close()
 
 
 # ---------------------------------------------------------------------------
@@ -495,24 +356,25 @@ async def send_to_peer(peer: PeerServer, envelope: FederationEnvelope, redis: Re
 # ---------------------------------------------------------------------------
 
 
-async def sweep_idle_sockets(redis: Redis) -> None:
+async def sweep_idle_sockets() -> None:
     for server_id, socket in list(_sockets.items()):
         if socket.idle_seconds() < settings.s2s_ws_idle_seconds:
             continue
-        logger.info("Closing idle websocket to %s (%.0fs)", server_id, socket.idle_seconds())
-        await _drop_socket(server_id, redis)
-        # The counter was already cleared when the socket opened, so traffic
-        # resumes over REST and has to earn its way back to a socket.
-        await reset_rest_counter(redis, server_id)
+        logger.info(
+            "Closing idle websocket link to %s (%.0fs)",
+            server_id,
+            socket.idle_seconds(),
+        )
+        await drop_socket(server_id)
 
 
-async def start_socket_sweeper(redis: Redis) -> None:
+async def start_socket_sweeper() -> None:
     async def _loop() -> None:
         interval = max(settings.s2s_ws_idle_sweep_seconds, 1)
         while True:
             await asyncio.sleep(interval)
             try:
-                await sweep_idle_sockets(redis)
+                await sweep_idle_sockets()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -523,24 +385,15 @@ async def start_socket_sweeper(redis: Redis) -> None:
 
 
 async def stop_all() -> None:
-    """Tear every socket and background task down on shutdown."""
-    global _sweeper
+    """Tear every link socket down on shutdown."""
     for server_id in list(_sockets):
         socket = _sockets.get(server_id)
         if socket is not None:
             with contextlib.suppress(Exception):
-                await _drop_socket(server_id, socket.redis)
+                await drop_socket(server_id)
 
     if _sweeper is not None:
         _sweeper.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await _sweeper
         _sweeper = None
-
-    await stop_directory_refresh_loop()
-
-    global _client
-    if _client is not None:
-        with contextlib.suppress(Exception):
-            await _client.aclose()
-        _client = None

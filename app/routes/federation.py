@@ -1,26 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-from time import time
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 from redis.asyncio import Redis
 
 from app.log import logger
 from app.models.federation import FederationEnvelope, ServerList
+from app.models.link import LinkCall, LinkResponse
 from app.routes.message import admit_connection, deliver_inbound
 from app.utility._redis import get_redis_client
 from app.utility.config import settings
-from app.utility.federation_crypto import (
-    check_and_record_nonce,
-    timestamp_is_fresh,
-    verify_envelope,
-)
-from app.utility.peers import get_peer, list_peers
+from app.utility import link as link_util
+from app.utility import peers
+from app.utility.link_keys import link_public_key_b64, sign_hex
 
 router = APIRouter(prefix="/federation", tags=["federation"])
 
-# A peer that opens a socket has to prove itself with a real envelope quickly,
+# A peer that opens a socket has to prove itself with a real link call quickly,
 # otherwise the endpoint is an unauthenticated socket-registration service.
 HANDSHAKE_TIMEOUT_SECONDS = 10
 
@@ -30,66 +28,154 @@ HANDSHAKE_TIMEOUT_SECONDS = 10
 WS_ADMISSION_KEY = "federation:ws:admission"
 
 
-async def authenticate_envelope(
-    envelope: FederationEnvelope, redis: Redis
-) -> None:
+# ---------------------------------------------------------------------------
+# Link handshake
+# ---------------------------------------------------------------------------
+
+
+async def _accept_link_call(call: LinkCall, redis: Redis, dialled: bool) -> None:
     """
-    Four checks, all of which have to pass, and all of which fail the same way
-    to the caller so nothing leaks about which stage failed.
+    Shared verification of a link call for both transports.
 
-    The point of the whole exercise is that we trust `senderId` only as far as
-    the directory vouches for it: the key that validates the signature comes
-    from our cached copy of the directory, never from the request.
+    `dialled` (a websocket hello) compares against the *dialing* peer's
+    pending token — the token a coordinator link minted for it. An HTTP link
+    call compares against our own pending token, because the connecting
+    server minted it under our id.
     """
-    peer = await get_peer(redis, envelope.senderId)
-    if peer is None:
-        raise HTTPException(status_code=401, detail="Unknown sender")
+    if dialled:
+        pending, coordinator_key = await link_util.coordinator_pending_token(
+            call.serverId
+        )
+    else:
+        pending, _ = await link_util.coordinator_pending_token()
+        coordinator_key = None
+    await link_util.admit_link_call(call, pending, coordinator_key)
 
-    now = int(time())
-    if not timestamp_is_fresh(envelope.timestamp, now):
-        raise HTTPException(status_code=401, detail="Stale envelope")
 
-    if not await check_and_record_nonce(redis, envelope.senderId, envelope.nonce, now):
-        raise HTTPException(status_code=401, detail="Replayed envelope")
+async def _pin_caller(call: LinkCall, redis: Redis) -> str:
+    """Pin the caller's id + url + key. The URL comes from the coordinator's
+    server list so we can dial them back and fall back to REST later."""
+    peer_url = await link_util.peer_url_from_directory(call.serverId)
+    await peers.pin_peer(call.serverId, peer_url, call.publicKey)
+    return peer_url
 
-    if not verify_envelope(envelope, peer.publicKey):
-        raise HTTPException(status_code=401, detail="Bad signature")
+
+def _link_response() -> LinkResponse:
+    if not settings.server_public_url:
+        raise HTTPException(
+            status_code=500,
+            detail="SERVER_PUBLIC_URL is not configured",
+        )
+    return LinkResponse(
+        serverId=settings.server_id,
+        publicKey=link_public_key_b64(),
+        serverUrl=settings.server_public_url,
+    )
 
 
 @router.get("/servers", response_model=ServerList)
 async def federation_servers(redis: Redis = Depends(get_redis_client)):
     """
-    Public directory: who this server knows about and how to verify them.
+    Public directory: who this server has linked with and how to verify them.
 
-    Unauthenticated on purpose, since the separate directory application has
-    to be able to read it. It only ever exposes ids, base URLs and public
-    keys, and it is rate limited in `app/rules.py`.
+    Unauthenticated on purpose, since the coordinator's server list has to be
+    able to read it. It only ever exposes ids, base URLs and public keys, and
+    it is rate limited in `app/rules.py`.
     """
-    return {"servers": await list_peers(redis)}
+    return {"servers": await peers.list_peers(redis)}
 
 
-@router.post("/messages")
-async def receive_federated_message(
-    envelope: FederationEnvelope,
+@router.post("/link", response_model=LinkResponse)
+async def accept_link(
+    call: LinkCall,
     redis: Redis = Depends(get_redis_client),
 ):
-    await authenticate_envelope(envelope, redis)
-    delivered = await deliver_inbound(envelope.message, envelope.recipients, redis)
-    return {"messageId": envelope.message.messageId, "delivered": delivered}
+    """
+    The one endpoint the connection flow needs from a peer.
+
+    A connecting server arrives with the coordinator-minted token and a
+    signature over it. Checks run in order: the token is still the one the
+    coordinator holds for us, then the signature must verify with the public
+    key in the request. Only then is the caller pinned, our identity is
+    handed back so they can do the same for us, and — as the connecting side
+    of the link — we open the websocket they will receive their dial on.
+    """
+    try:
+        await _accept_link_call(call, redis, dialled=False)
+        peer_url = await _pin_caller(call, redis)
+    except link_util.LinkRejected as exc:
+        logger.warning("Rejected link from %s: %s", call.serverId, exc)
+        raise HTTPException(status_code=401, detail="Link rejected")
+
+    answer = _link_response()
+    asyncio.create_task(_answer_with_dial(call.serverId, peer_url, call.token))
+    return answer
+
+
+async def _answer_with_dial(caller_server_id: str, caller_url: str, token: str) -> None:
+    """
+    Post-link dial back to the connecting server.
+
+    Both servers hold the same token, so the hello reuses it signed with our
+    link key; the peer verifies it against the coordinator slot for us the
+    same way this endpoint verified their call. Failure is logged and left
+    alone: the initiator still has the REST fallback, and the outbox sweeper
+    will re-request links later.
+    """
+    hello = LinkCall(
+        serverId=settings.server_id,
+        token=token,
+        signature=sign_hex(token.encode("utf-8")),
+        publicKey=link_public_key_b64(),
+    ).model_dump_json()
+    try:
+        await peers.open_link_socket(caller_server_id, caller_url, hello)
+    except Exception as exc:
+        logger.warning("Could not dial %s after link: %s", caller_server_id, exc)
+
+
+# ---------------------------------------------------------------------------
+# Link websocket
+# ---------------------------------------------------------------------------
+
+
+async def _deliver_link_frame(envelope_text: str, sender_id: str) -> None:
+    """
+    One message frame on an authenticated link socket.
+
+    The handshake already pinned the peer and bound the socket to them, so
+    per-frame verification is just the sender id matching the link. Anything
+    else is logged and dropped, not fatal: the link stays up.
+    """
+    try:
+        envelope = FederationEnvelope.model_validate_json(envelope_text)
+    except ValidationError:
+        logger.warning("Malformed federated frame from %s dropped", sender_id)
+        return
+    if envelope.senderId != sender_id:
+        logger.warning("Frame from %s claims sender %s, dropped", sender_id, envelope.senderId)
+        return
+    try:
+        await deliver_inbound(envelope.message, envelope.recipients, get_redis_client())
+    except Exception as exc:
+        logger.warning("Delivering frame from %s failed: %s", sender_id, exc)
 
 
 @router.websocket("/ws")
 async def federation_websocket(websocket: WebSocket):
     """
-    The same authenticated envelope over a socket instead of over HTTP.
+    The link flow over a socket instead of over HTTP.
 
     Deliberately not bolted onto the user-facing `/api/messages/ws`: that one
     is a per-user lease keyed on a user JWT, this one is server-to-server with
-    an entirely different trust model.
+    an entirely different trust model. The first frame is the `LinkCall`
+    (token + signature) instead of a message envelope; once it checks out the
+    link is registered so either side can push, and every later frame is an
+    authenticated `FederationEnvelope`.
 
     No keepalive is sent from either end, so the socket ends when traffic
-    stops. The receive timeout mirrors the sender's idle clock and only exists
-    to reclaim a socket whose peer vanished without closing.
+    stops. The receive timeout mirrors the sweeper's idle clock and only
+    exists to reclaim a socket whose peer vanished without closing.
     """
     redis: Redis = get_redis_client()
     sender_hint = websocket.headers.get("x-federation-sender", "")
@@ -100,52 +186,67 @@ async def federation_websocket(websocket: WebSocket):
         return
 
     await websocket.accept()
+    call: LinkCall | None = None
     try:
         raw = await asyncio.wait_for(
             websocket.receive_text(), timeout=HANDSHAKE_TIMEOUT_SECONDS
         )
+        call = LinkCall.model_validate_json(raw)
     except Exception:
-        await websocket.close(code=1008, reason="No authenticated first frame")
+        await websocket.close(code=1008, reason="No authenticated link frame")
+        return
+
+    if sender_hint and call is not None and call.serverId != sender_hint:
+        await websocket.close(code=1008, reason="Sender does not match hello")
+        return
+
+    if call is None:
+        await websocket.close(code=1008, reason="Malformed link frame")
         return
 
     try:
-        envelope = FederationEnvelope.model_validate_json(raw)
-    except Exception:
-        await websocket.close(code=1008, reason="Malformed envelope")
+        await _accept_link_call(call, redis, dialled=True)
+        await _pin_caller(call, redis)
+    except link_util.LinkRejected as exc:
+        logger.warning("Rejected websocket link from %s: %s", call.serverId, exc)
+        await websocket.close(code=1008, reason="Link authentication failed")
         return
 
-    if sender_hint and envelope.senderId != sender_hint:
-        await websocket.close(code=1008, reason="Sender does not match handshake")
-        return
-
+    # From here the peer's socket is this server's live link to them, which is
+    # exactly what the connecting initiator is waiting for.
+    socket = await peers.attach_inbound_socket(call.serverId, websocket)
     try:
-        await authenticate_envelope(envelope, redis)
-    except HTTPException:
-        await websocket.close(code=1008, reason="Authentication failed")
+        await websocket.send_text(_link_response().model_dump_json())
+    except Exception:
+        await peers.drop_socket(call.serverId)
         return
-
-    await deliver_inbound(envelope.message, envelope.recipients, redis)
 
     idle_timeout = settings.s2s_ws_idle_seconds + 30
     try:
         while True:
             raw = await asyncio.wait_for(websocket.receive_text(), timeout=idle_timeout)
-            try:
-                envelope = FederationEnvelope.model_validate_json(raw)
-                await authenticate_envelope(envelope, redis)
-                await deliver_inbound(envelope.message, envelope.recipients, redis)
-            except HTTPException as exc:
-                # A bad frame is dropped, not fatal: the link itself is still
-                # authenticated and still worth keeping for the next message.
-                logger.warning("Rejected federated frame from %s: %s", sender_hint, exc.detail)
-            except Exception as exc:
-                logger.warning("Bad federated frame from %s: %s", sender_hint, exc)
+            await _deliver_link_frame(raw, call.serverId)
     except (asyncio.TimeoutError, WebSocketDisconnect):
         pass
     except Exception as exc:
         logger.warning("Federation websocket error: %s", exc)
     finally:
+        await peers.drop_socket(call.serverId)
         try:
             await websocket.close()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# Frame pump for sockets this process dialled outbound
+# ---------------------------------------------------------------------------
+
+
+async def handle_remote_frame(raw: str, server_id: str) -> None:
+    """
+    Envelope frames arriving over an outbound link socket, pumped here by
+    `peers.set_inbound_handler` (wired up in main.py). Same socket-bound
+    identity check as the server-side route.
+    """
+    await _deliver_link_frame(raw, server_id)

@@ -43,9 +43,13 @@ class FederationEnvelope(BaseModel):
     """
     What actually crosses the wire between two servers.
 
-    `signature` covers every other field, canonicalised, so nothing can be
-    swapped in transit. The receiver resolves `senderId` against its own copy
-    of the directory to find the key that has to validate it.
+    Envelopes carry no signature: the channel was authenticated at handshake
+    time (coordinator token + challenge signature) and every frame of that
+    socket is bound to the pinned peer, so the per-frame cost is a sender-id
+    comparison, not a signature check.
+
+    `signing_payload` stays here for compatibility with any peer that still
+    signs envelopes REST-side.
     """
 
     senderId: str = Field(..., max_length=64)
@@ -53,7 +57,7 @@ class FederationEnvelope(BaseModel):
     recipients: list[Recipients] = Field(..., max_length=1000)
     timestamp: int
     nonce: str = Field(..., max_length=64)
-    signature: str = Field(..., max_length=256)
+    signature: str = Field("", max_length=256)
 
     def signing_payload(self) -> dict:
         """

@@ -66,6 +66,23 @@ class Peer(Base):
     last_seen: Mapped[int] = mapped_column(Integer)
 
 
+class FederationOutbox(Base):
+    """Remote messages waiting for a live link to their home server.
+
+    Written BEFORE any connection is prepared (`relay.deliver`), so a slow
+    handshake or a coordinator outage costs latency, never the message. Rows
+    drain over the websocket as soon as a link is open and the relay sweeper
+    retries what is left until the attempt cap.
+    """
+    __tablename__ = "federation_outbox"
+
+    seq: Mapped[int] = mapped_column(BigPK, primary_key=True, autoincrement=True)
+    envelope: Mapped[str] = mapped_column(Text)  # signed FederationEnvelope JSON
+    target_server_id: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[int] = mapped_column(Integer)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
 # ---------------------------------------------------------------------------
 
 # Indexes replace the Redis lists/sets. Feeds are newest first (seq DESC) and

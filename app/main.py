@@ -14,11 +14,11 @@ from app.utility.limiter import Limiter
 from app.utility._redis import get_redis_client, close_redis, init_redis
 from app.rules import rules
 from app.utility.config import settings
-from app.utility.peers import (
-    start_directory_refresh_loop,
-    start_socket_sweeper,
-    stop_all,
-)
+from app.utility import peers
+from app.utility.peers import start_socket_sweeper, stop_all
+from app.utility.relay import start_outbox_sweeper, stop_outbox_sweeper
+from app.utility.link_keys import load_link_private_key
+from app.routes import federation as federation_routes
 from app.routers import api_router
 from app.database.db import check_db, get_db, close_db, init_db
 from app.utility.bans import load_bans_into_redis
@@ -361,15 +361,21 @@ def create_app() -> FastAPI:
         logger.info("Startup: ban list synced into Redis (%s banned user ids)", banned)
         await start_sweeper()
         await start_media_worker()
-        # Federation: pull the directory once so routing works for the very
-        # first message, then keep it warm on the daily loop.
-        await start_directory_refresh_loop(app.state.redis)
-        await start_socket_sweeper(app.state.redis)
+        # Federation: link sockets route inbound frames to the delivery path,
+        # and the outbox sweeper drains messages that are already durable.
+        peers.set_inbound_handler(federation_routes.handle_remote_frame)
+        try:
+            load_link_private_key()  # fail fast: the handshake needs it
+        except Exception as exc:
+            logger.warning("Link key unavailable at startup: %s", exc)
+        await start_outbox_sweeper(app.state.redis)
+        await start_socket_sweeper()
         
 
 
     @app.on_event("shutdown")
     async def shutdown_event():
+        await stop_outbox_sweeper()
         await stop_all()
         # shutdown, before close_redis
         await stop_media_worker()

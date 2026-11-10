@@ -147,15 +147,9 @@ rules = {
     "/api/admin/invite-pin-revoke":                         "10-1_30-5_60-15",
 
     # ── Server-to-server federation ────────────────────────────────────
-    # Public directory, unauthenticated, so IP+UA keyed and shared across
-    # everyone behind one NAT. Deliberately not a fetch trigger:
-    # `peers.refresh_directory` is the only thing that reaches the directory,
-    # so hammering this route cannot amplify into outbound traffic.
+    # The link route is the handshake surface; it only ever publishes ids,
+    # urls and pinned public keys. Unauthenticated, IP+UA keyed.
     "/api/federation/servers":                              "20-1_100-5_300-30",
-    # Inbound envelopes. The ceiling sits far above the 5-per-minute
-    # websocket-escalation threshold, so the transport upgrade is what carries
-    # the volume and this limit is only a backstop. Note it is IP+UA keyed,
-    # which is wrong for peers behind shared NAT; the Ed25519 verification in
-    # `federation_crypto.verify_envelope` is the real gate.
-    "/api/federation/messages":                             "600-1_3000-5_10000-30",
+    "/api/federation/link":                                 "10-1_60-5_200-30",
+    # Messages move only over link websockets, so there is no rate to tune.
 }

@@ -1,10 +1,8 @@
 import os
-import secrets
 from time import time
 from typing import Any
 from uuid import uuid4
 
-import httpx
 from fastapi import APIRouter, Body, Depends
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,13 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.db import SessionLocal, get_db
 from app.database.message_store import ack_messages as store_ack
 from app.database.message_store import pending_payloads, store_message
-from app.models.federation import FederationEnvelope
 from app.models.messages import Message, MessageEmit
+from app.utility import relay
 from app.utility._redis import get_redis_client
 from app.utility.auth import require_jwe_auth
 from app.utility.config import settings
-from app.utility.federation_crypto import sign_payload
-from app.utility.peers import get_peer, send_to_peer
 
 protocol_version = int(os.environ.get("PROTOCOL_VERSION", "1"))
 router = APIRouter(prefix="", tags=["messages"])
@@ -248,28 +244,11 @@ async def forward_message(
     """
     Hand one message to the server named by `server_id`.
 
-    The destination is resolved from the cached directory rather than a single
-    hardcoded forwarder, so every peer has its own address and its own key.
+    Ordering lives in `relay.deliver`: if a link is already open it goes over
+    it at once, otherwise the signed envelope is queued in the outbox and the
+    coordinator handshake runs after the message is durable.
     """
-    peer = await get_peer(redis, server_id)
-    if peer is None:
-        return {"transport": None, "error": f"unknown server {server_id}"}
-
-    envelope = FederationEnvelope(
-        senderId=settings.server_id,
-        message=MessageEmit.model_validate_json(payload),
-        recipients=recipients,
-        timestamp=int(time()),
-        nonce=secrets.token_hex(16),
-        signature="",
-    )
-    envelope.signature = sign_payload(envelope.signing_payload())
-
-    try:
-        transport = await send_to_peer(peer, envelope, redis)
-        return {"transport": transport, "error": None}
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError, RuntimeError) as exc:
-        return {"transport": None, "error": str(exc)}
+    return await relay.deliver(server_id, payload, recipients, redis)
 
 
 async def deliver_inbound(
