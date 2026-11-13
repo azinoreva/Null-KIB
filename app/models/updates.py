@@ -264,7 +264,12 @@ class UpdateProgress(BaseModel):
 class Comment(BaseModel):
     update_id: str  = Field(..., max_length=40)
     reply_to: Optional[str] = Field(None, description="This is if the comment is a reply to another comment", max_length=40)  
-    at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment", max_length=100) 
+    at_user: Optional[str] = Field(
+        None,
+        description="User ID to notify when this comment mentions them",
+        min_length=32,
+        max_length=36,
+    )
     media: bool = False
     nickname: Optional[str] = Field(None, description="The name of the poster", max_length=40) 
     avatar: Optional[str] = Field(None, max_length=5000, description="Avatar spec or URL for the poster")

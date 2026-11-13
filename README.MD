@@ -735,13 +735,20 @@ longer exists. Deletion is rate-limited like posting (§14.2).
 
 | Route | Behaviour |
 |---|---|
-| `POST /api/comment_to_post` | Appends a top-level comment to the update's LMDB comment list. Extends the post's expiry. |
+| `POST /api/comment_to_post` | Appends a top-level comment to the update's LMDB comment list. Extends the post's expiry and notifies the post owner. |
 | `POST /api/comment_to_comment` | Requires `reply_to` to identify a comment on the same update. Appends the reply to that update's LMDB list. |
 | `GET /api/check_comments/{update_id}` | Reads comments from LMDB, oldest first. CDN cache lifetime: 120 seconds. |
 | `POST /api/delete_comment` | Body: `{update_id, comment_id}`. Only the comment's author may delete it. |
+| `GET /api/notifications` | Atomically returns and clears the authenticated user's Redis notification list. |
 
-Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "text" }`. Responses include
+Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "text" }`. `at_user`, when present,
+is the mentioned user's 32–36 character user ID. It creates a notification for that user on both
+top-level comments and replies. Only top-level comments notify the post owner. Responses include
 `comment_id`, `user_id`, `reply_to` and `at_user`, so replies keep their parent.
+Notifications are queued in Redis lists keyed by recipient user ID and remain there until fetched.
+`GET /api/notifications` requires authentication and atomically reads and deletes the caller's
+list, returning `{"notifications": [...]}`. Each item includes its `update_id`, `comment_id`,
+sender `user_id` and `nickname`, plus whether the sender mentioned the recipient.
 Comments are stored in LMDB, keyed by update ID; PostgreSQL is no longer the comment store. On
 startup, any existing PostgreSQL comments are copied to LMDB and the legacy `comments` table is
 dropped. Deleting an update (including expiration cleanup) also removes its LMDB comment list.
@@ -880,6 +887,7 @@ All paths are under `/api` unless noted. "Rule" is the key in `app/rules.py`.
 | `POST` | `/comment_to_post` | user | Comment |
 | `POST` | `/comment_to_comment` | user | Reply |
 | `GET` | `/check_comments/{update_id}` | public | Read comments |
+| `GET` | `/notifications` | user | Atomically read and clear notifications |
 | `POST` | `/delete_comment` | user | Delete own comment |
 | `POST` | `/check_update_progress?update_id=` | user | Read counters |
 | `POST` | `/mark_update_read` | user | View / like / follow / dislike |

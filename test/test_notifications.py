@@ -1,0 +1,126 @@
+import json
+import os
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi import Response
+
+os.environ.setdefault(
+    "DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test"
+)
+
+from app.models.updates import Comment
+from app.routes import updates
+
+
+POST_OWNER = "o" * 32
+COMMENTER = "c" * 32
+MENTIONED_USER = "m" * 32
+UPDATE_ID = "update-1"
+
+
+class FakeRedis:
+    def __init__(self):
+        self.notifications = []
+        self.eval_args = None
+
+    async def rpush(self, key, value):
+        self.notifications.append((key, json.loads(value)))
+
+    async def eval(self, script, number_of_keys, key):
+        self.eval_args = (script, number_of_keys, key)
+        return ['{"type":"comment","update_id":"update-1"}']
+
+
+class FakeDB:
+    async def commit(self):
+        pass
+
+
+class TestNotifications(unittest.IsolatedAsyncioTestCase):
+    async def test_top_level_comment_notifies_owner_and_mention(self):
+        redis = FakeRedis()
+        comment = Comment(
+            update_id=UPDATE_ID,
+            at_user=MENTIONED_USER,
+            nickname="Commenter",
+            text="A comment",
+        )
+        with (
+            patch.object(updates, "_bump_update", new=AsyncMock(return_value=POST_OWNER)),
+            patch.object(updates.update_feed_cache, "append_comment", new=AsyncMock()),
+        ):
+            result = await updates.comment_to_post(
+                comment, {"sub": COMMENTER}, redis, FakeDB()
+            )
+
+        self.assertEqual(result.update_id, UPDATE_ID)
+        self.assertEqual(
+            {key for key, _ in redis.notifications},
+            {
+                f"notifications:{POST_OWNER}",
+                f"notifications:{MENTIONED_USER}",
+            },
+        )
+        for _, notification in redis.notifications:
+            self.assertEqual(notification["update_id"], UPDATE_ID)
+            self.assertEqual(notification["user_id"], COMMENTER)
+        self.assertEqual(
+            {
+                key.rsplit(":", 1)[1]: notification["mentioned"]
+                for key, notification in redis.notifications
+            },
+            {POST_OWNER: False, MENTIONED_USER: True},
+        )
+
+    async def test_reply_notifies_mentioned_user_but_not_post_owner(self):
+        redis = FakeRedis()
+        comment = Comment(
+            update_id=UPDATE_ID,
+            reply_to="parent-comment",
+            at_user=MENTIONED_USER,
+            nickname="Commenter",
+            text="A reply",
+        )
+        with (
+            patch.object(updates, "_bump_update", new=AsyncMock(return_value=POST_OWNER)),
+            patch.object(
+                updates.update_feed_cache,
+                "get_comments",
+                new=AsyncMock(
+                    return_value=[{"comment_id": "parent-comment"}]
+                ),
+            ),
+            patch.object(updates.update_feed_cache, "append_comment", new=AsyncMock()),
+        ):
+            result = await updates.comment_to_comment(
+                comment, {"sub": COMMENTER}, redis, FakeDB()
+            )
+
+        self.assertEqual(result.reply_to, "parent-comment")
+        self.assertEqual(
+            [key for key, _ in redis.notifications],
+            [f"notifications:{MENTIONED_USER}"],
+        )
+
+    async def test_notifications_route_uses_atomic_read_and_delete_script(self):
+        redis = FakeRedis()
+        response = Response()
+
+        result = await updates.get_notifications(
+            response, {"sub": POST_OWNER}, redis
+        )
+
+        self.assertEqual(
+            result, {"notifications": [{"type": "comment", "update_id": UPDATE_ID}]}
+        )
+        script, number_of_keys, key = redis.eval_args
+        self.assertEqual(number_of_keys, 1)
+        self.assertEqual(key, f"notifications:{POST_OWNER}")
+        self.assertIn("LRANGE", script)
+        self.assertIn("DEL", script)
+        self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+
+
+if __name__ == "__main__":
+    unittest.main()

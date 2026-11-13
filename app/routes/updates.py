@@ -63,6 +63,14 @@ expiration = int(os.getenv("UPDATE_EXPIRATION", str(60 * 60 * 24 * 7)))
 # Only the annotator queue is still in Redis.
 ANNOTATOR_STREAM_KEY = "updates:annotator"
 ANNOTATOR_GROUP = "annotators"
+NOTIFICATIONS_KEY_PREFIX = "notifications:"
+NOTIFICATIONS_READ_SCRIPT = """
+local notifications = redis.call('LRANGE', KEYS[1], 0, -1)
+if #notifications > 0 then
+    redis.call('DEL', KEYS[1])
+end
+return notifications
+"""
 annotations = bool(os.getenv("ANNOTATIONS", False))
 
 
@@ -406,16 +414,42 @@ async def get_updates(
 # Comments
 # ---------------------------------------------------------------------------
 
-async def _bump_update(db: AsyncSession, update_id: str, now: int) -> None:
-    """Extend the post's life; rowcount 0 means it is missing or expired."""
+async def _bump_update(db: AsyncSession, update_id: str, now: int) -> str:
+    """Extend the post's life and return its owner; missing/expired means 404."""
     result = await db.execute(
         sql_update(Update)
         .where(Update.update_id == update_id, _live(now))
         .values(expires_at=now + expiration)
+        .returning(Update.user_id)
     )
-    if result.rowcount == 0:
+    owner_id = result.scalar_one_or_none()
+    if owner_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired"
+        )
+    return owner_id
+
+
+async def _queue_comment_notifications(
+    redis: Redis,
+    comment_row: dict,
+    recipients: dict[str, bool],
+) -> None:
+    """Queue one comment event per recipient; the bool marks a direct mention."""
+    for recipient_id, mentioned in recipients.items():
+        if recipient_id == comment_row["user_id"]:
+            continue
+        notification = {
+            "type": "comment",
+            "update_id": comment_row["update_id"],
+            "comment_id": comment_row["comment_id"],
+            "user_id": comment_row["user_id"],
+            "nickname": comment_row["nickname"],
+            "mentioned": mentioned,
+        }
+        await redis.rpush(
+            NOTIFICATIONS_KEY_PREFIX + recipient_id,
+            json.dumps(notification, separators=(",", ":")),
         )
 
 
@@ -423,11 +457,12 @@ async def _bump_update(db: AsyncSession, update_id: str, now: int) -> None:
 async def comment_to_post(
     comment: Comment,
     user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
     db: AsyncSession = Depends(get_db),
 ):
     """Add a top-level comment. Extends the post's expiration."""
     now = int(time.time())
-    await _bump_update(db, comment.update_id, now)
+    owner_id = await _bump_update(db, comment.update_id, now)
     await db.commit()
     row = {
         "comment_id": str(uuid4()),
@@ -441,6 +476,12 @@ async def comment_to_post(
         "text": comment.text,
     }
     await update_feed_cache.append_comment(row)
+    recipients = {}
+    if owner_id != row["user_id"]:
+        recipients[owner_id] = False
+    if comment.at_user and comment.at_user != row["user_id"]:
+        recipients[comment.at_user] = True
+    await _queue_comment_notifications(redis, row, recipients)
     return _comment_response(row)
 
 
@@ -448,6 +489,7 @@ async def comment_to_post(
 async def comment_to_comment(
     comment: Comment,
     user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
     db: AsyncSession = Depends(get_db),
 ):
     """Reply to an existing comment on the same update. Requires reply_to."""
@@ -474,6 +516,8 @@ async def comment_to_comment(
         "text": comment.text,
     }
     await update_feed_cache.append_comment(row)
+    if comment.at_user:
+        await _queue_comment_notifications(redis, row, {comment.at_user: True})
     return _comment_response(row)
 
 
@@ -672,3 +716,16 @@ async def get_update(
         )
     grouped = await _categories_for(db, [row.update_id])
     return _feed_doc(row, grouped.get(row.update_id, []))
+
+
+@router.get("/notifications")
+async def get_notifications(
+    response: Response,
+    user: dict = Depends(require_jwe_auth),
+    redis: Redis = Depends(get_redis_client),
+):
+    """Atomically return and clear the caller's notification list."""
+    response.headers["Cache-Control"] = "private, no-store"
+    key = NOTIFICATIONS_KEY_PREFIX + user["sub"]
+    notifications = await redis.eval(NOTIFICATIONS_READ_SCRIPT, 1, key)
+    return {"notifications": [json.loads(item) for item in notifications]}

@@ -90,12 +90,23 @@ class TestClientContract(unittest.TestCase):
                 "update_id": UPDATE_ID,
                 "reply_to": "comment-1",
                 "media": False,
-                "at_user": "@Grace",
+                "at_user": "12345678901234567890123456789012",
                 "nickname": "Alan",
                 "text": "Agreed",
             }
         )
         self.assertEqual(reply.reply_to, "comment-1")
+        self.assertEqual(reply.at_user, "12345678901234567890123456789012")
+
+    def test_mention_recipient_must_be_a_user_id(self):
+        with self.assertRaises(ValueError):
+            Comment.model_validate(
+                {
+                    "update_id": UPDATE_ID,
+                    "at_user": "@Grace",
+                    "text": "Hello",
+                }
+            )
 
     def test_mark_update_read_body_is_accepted(self):
         body = {

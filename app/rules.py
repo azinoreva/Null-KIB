@@ -101,6 +101,7 @@ rules = {
     "/api/comment_to_post":                                 "20-1_60-5_100-30",
     "/api/comment_to_comment":                              "20-1_60-5_100-30",
     "/api/delete_comment":                                  "10-1_30-5_60-15",
+    "/api/notifications":                                   "30-1_100-5",
     # Long-lived SSE. The limit here is really a connection-flood guard, so it
     # counts stream opens rather than message volume.
     "/api/updates/subscribe":                               "10-1_30-5",
