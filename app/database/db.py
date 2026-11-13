@@ -63,6 +63,7 @@ async def init_db() -> None:
                     batch.clear()
             if batch:
                 await update_feed_cache.import_legacy_comments(batch)
+            await result.close()
             await conn.execute(text("DROP TABLE comments"))
 
 
