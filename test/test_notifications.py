@@ -24,6 +24,9 @@ class FakeRedis:
         self.notifications = []
         self.eval_args = None
 
+    async def lpush(self, key, value):
+        self.notifications.append((key, value))
+
     async def rpush(self, key, value):
         self.notifications.append((key, json.loads(value)))
 
@@ -38,6 +41,38 @@ class FakeDB:
 
 
 class TestNotifications(unittest.IsolatedAsyncioTestCase):
+    async def test_create_update_json_encodes_legacy_task_queue_item(self):
+        redis = FakeRedis()
+        updates_model = updates.updatesModel.model_validate(
+            {
+                "nickname": "Poster",
+                "media": False,
+                "text": "A post",
+                "categories": ["news"],
+            }
+        )
+        with (
+            patch.object(updates, "is_banned", new=AsyncMock(return_value=False)),
+            patch.object(
+                updates, "_create_update", new=AsyncMock(return_value="update-1")
+            ),
+        ):
+            result = await updates.write_user_updates(
+                updates_model,
+                {"sub": POST_OWNER},
+                redis,
+                FakeDB(),
+            )
+
+        self.assertEqual(result.update_id, "update-1")
+        self.assertEqual(len(redis.notifications), 1)
+        key, queued_task = redis.notifications[0]
+        self.assertEqual(key, "task_queue")
+        self.assertEqual(
+            json.loads(queued_task),
+            {"func": "annotate_this", "arg": "update-1"},
+        )
+
     async def test_top_level_comment_notifies_owner_and_mention(self):
         redis = FakeRedis()
         comment = Comment(

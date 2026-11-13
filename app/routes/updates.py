@@ -267,10 +267,10 @@ async def write_user_updates(
         )
 
     update_id = await _create_update(db, redis, user_id, updates)
-    await redis.lpush("task_queue", {
-        "func": "annotate_this",
-        "arg": update_id
-    })
+    await redis.lpush(
+        "task_queue",
+        json.dumps({"func": "annotate_this", "arg": update_id}),
+    )
     return UpdatesResponse(
         update_id=update_id,
         user_id=user_id,
