@@ -226,15 +226,6 @@ class updatesModel(BaseModel):
     hashtag: Optional[str] = Field(None, max_length=300, description="This is a tag that is used to deeply root the categories, seperated by commas")
 
 
-class RequestUpdates(BaseModel):
-    user_ids: Optional[List[str]] = Field(None, description="The user IDs to retrieve updates for, this is for people who want to see updates from specific people only and not everyone", max_length=100)
-    category: Optional[Categories] = Field(None, description="A single category to filter by")
-    categories: Optional[List[Categories]] = Field(None, max_length=50, description="Multiple categories to filter by (used by the feed-control preferences). Omit all filters to get every update.")
-    hashtags: Optional[List[Annotated[str, Field(max_length=20)]]] = Field(None, max_length = 10)
-    before: Optional[int] = Field(default=0, description="Seq cursor: return updates with seq strictly below this value. 0 (the default) starts from the newest page.", ge=0)
-    limit: int = Field(default=20, le=500)
-
-
 # Return a list of hashtags that are available or trending.
 class ReturnListAvailable(BaseModel):
     hashtags: List[str] = Field(..., max_length=50, description="The list of hashtags")
@@ -280,6 +271,11 @@ class Comment(BaseModel):
     text: str = Field(..., description="Not encrypted text")  
 
 
+class DeleteComment(BaseModel):
+    update_id: str = Field(..., max_length=40)
+    comment_id: str = Field(..., max_length=40)
+
+
 class CommentResponse(BaseModel):
     update_id: str
     comment_id: str
@@ -292,9 +288,8 @@ class CommentResponse(BaseModel):
     at_user: Optional[str] = Field(None, description="This is if the comment is a reply to another comment")
 
 
-# Now what happens is that if people keep commenting on a post the time of
-# expiration of that post keeps being extended. Else it dies off. This is to
-# protect the db from bloating.
+# If people keep commenting on a post, its expiration is extended. Otherwise,
+# the post and its LMDB comment list expire and are cleaned up.
 class AllComments(BaseModel):
     update_id: str
     comments: List[CommentResponse]

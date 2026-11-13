@@ -32,6 +32,8 @@ WEBSOCKET_ADMISSION_DELAY_SECONDS = float(
     os.environ.get("WEBSOCKET_ADMISSION_DELAY_SECONDS", "0.1")
 )
 WEBSOCKET_ACTIVE_KEY = "websocket:active"
+WEBSOCKET_OPENED_KEY = "websocket:opened"
+WEBSOCKET_CONN_KEY = "websocket:conn"
 WEBSOCKET_ADMISSION_KEY = "websocket:admission"
 WEBSOCKET_USER_KEY_PREFIX = "websocket:user:"
 
@@ -64,6 +66,15 @@ def build_message_emit(message: Message, sender_id: str) -> MessageEmit:
 # One zset, scored with the time each connection's lease runs out. A member is
 # "online" while its score is in the future, so a crashed connection ages out
 # on its own and there is nothing to clean up.
+#
+# Sockets are never refused for being too many. Two side structures make the
+# "drop the oldest" policy possible:
+#   - `websocket:opened`  zset of connection ids scored with connect time, so
+#     the longest-lived sockets can be found with one ZRANGEBYSCORE.
+#   - `websocket:conn`    hash of connection id → user id, so an evicted
+#     connection's presence lease and user key can be cleared atomically.
+# A displaced socket is not told directly; it notices its user key no longer
+# names it (see the lease watchdog in websocket.py) and closes itself.
 # ---------------------------------------------------------------------------
 
 # Check-and-set in one round trip. Doing a ZSCORE and then a separate ZADD
@@ -72,25 +83,80 @@ def build_message_emit(message: Message, sender_id: str) -> MessageEmit:
 _ACQUIRE_LUA = """
 local online_key = KEYS[1]
 local active_key = KEYS[2]
-local user_key = KEYS[3]
+local opened_key = KEYS[3]
+local conn_user_key = KEYS[4]
+local user_key = KEYS[5]
+local connection_id = ARGV[1]
 local now = tonumber(ARGV[2])
 local new_score = tonumber(ARGV[3])
 local max_connections = tonumber(ARGV[4])
-local connection_id = ARGV[1]
 local user_id = ARGV[5]
+local user_key_prefix = ARGV[6]
 
+-- 1. Reap dead sockets first: an expired lease frees its own slot. (The
+--    dynamically built user key is fine here: this Redis is standalone, not
+--    clustered, so key names need not be declared up front.)
+local dead = redis.call('ZRANGEBYSCORE', active_key, 0, now)
+for _, dead_id in ipairs(dead) do
+    local dead_user = redis.call('HGET', conn_user_key, dead_id)
+    redis.call('ZREM', opened_key, dead_id)
+    redis.call('HDEL', conn_user_key, dead_id)
+    if dead_user then
+        local current = redis.call('GET', user_key_prefix .. dead_user)
+        if current == dead_id then
+            redis.call('DEL', user_key_prefix .. dead_user)
+            redis.call('ZREM', online_key, dead_user)
+        end
+    end
+end
 redis.call('ZREMRANGEBYSCORE', active_key, 0, now)
 redis.call('ZREMRANGEBYSCORE', online_key, 0, now)
 
-local existing = redis.call('ZSCORE', online_key, user_id)
-if existing and tonumber(existing) > now then
-    return 0
+-- 2. The caller already holds a live socket: the older one loses to this
+--    newer one instead of the newer one being refused.
+local previous = redis.call('GET', user_key)
+if previous then
+    redis.call('ZREM', active_key, previous)
+    redis.call('ZREM', opened_key, previous)
+    redis.call('HDEL', conn_user_key, previous)
+    redis.call('DEL', user_key)
+end
+
+-- 3. At the global cap: evict the longest-lived sockets until there is room.
+while redis.call('ZCARD', active_key) >= max_connections do
+    local oldest = redis.call('ZRANGEBYSCORE', opened_key, 0, '+inf', 'LIMIT', 0, 1)
+    local evicted = false
+    for _, victim in ipairs(oldest) do
+        redis.call('ZREM', opened_key, victim)
+        if redis.call('ZSCORE', active_key, victim) then
+            local victim_user = redis.call('HGET', conn_user_key, victim)
+            redis.call('ZREM', active_key, victim)
+            redis.call('HDEL', conn_user_key, victim)
+            if victim_user then
+                local current = redis.call('GET', user_key_prefix .. victim_user)
+                if current == victim then
+                    redis.call('DEL', user_key_prefix .. victim_user)
+                    redis.call('ZREM', online_key, victim_user)
+                end
+            end
+            evicted = true
+        end
+    end
+    if not evicted then
+        -- `opened` exhausted while `active` is full: state has drifted (e.g.
+        -- keys were written by an older build). Do not loop forever; fall
+        -- through to the cap check and refuse this one socket.
+        break
+    end
 end
 if redis.call('ZCARD', active_key) >= max_connections then
     return -1
 end
 
+-- 4. The new connection takes the slots.
 redis.call('ZADD', active_key, new_score, connection_id)
+redis.call('ZADD', opened_key, now, connection_id)
+redis.call('HSET', conn_user_key, connection_id, user_id)
 redis.call('ZADD', online_key, new_score, user_id)
 redis.call('SET', user_key, connection_id, 'EX', math.ceil(new_score - now))
 return 1
@@ -98,12 +164,36 @@ return 1
 
 _RELEASE_LUA = """
 local connection_id = ARGV[1]
+local user_id = ARGV[2]
 if redis.call('GET', KEYS[2]) == connection_id then
     redis.call('DEL', KEYS[2])
-    redis.call('ZREM', KEYS[1], ARGV[2])
+    redis.call('ZREM', KEYS[1], user_id)
     redis.call('ZREM', KEYS[3], connection_id)
+    redis.call('ZREM', KEYS[4], connection_id)
+    redis.call('HDEL', KEYS[5], connection_id)
 end
 return 1
+"""
+
+# Refresh the lease only while this connection still owns the user key. Once
+# a socket has been displaced (or timed out), it stops refreshing, so its
+# slots go to whoever holds the lease now.
+_REFRESH_LUA = """
+local online_key = KEYS[1]
+local active_key = KEYS[2]
+local user_key = KEYS[3]
+local expires_at = tonumber(ARGV[1])
+local user_id = ARGV[2]
+local connection_id = ARGV[3]
+local ttl = tonumber(ARGV[4])
+
+if redis.call('GET', user_key) == connection_id then
+    redis.call('ZADD', online_key, expires_at, user_id)
+    redis.call('ZADD', active_key, expires_at, connection_id)
+    redis.call('EXPIRE', user_key, ttl)
+    return 1
+end
+return 0
 """
 
 _ADMISSION_LUA = """
@@ -129,39 +219,57 @@ async def is_currently_online(redis: Redis, user_id: str, now: float) -> bool:
 async def try_acquire_connection(redis: Redis, user_id: str) -> tuple[str | None, int]:
     """Take the per-user and global connection slots.
 
-    The result is (connection id, status): 1 means acquired, 0 means the user
-    already has a live socket, and -1 means the global cap is full.
+    The result is (connection id, status): 1 means acquired, and -1 means the
+    cap could not be cleared even after evicting the oldest sockets — only
+    possible when Redis state has drifted. Neither the global cap nor an
+    existing socket for the same user refuses the new connection: older
+    sockets are dropped to make room, and a displaced socket notices it lost
+    its lease (websocket.py's watchdog) and closes itself.
     """
     now = time()
     connection_id = str(uuid4())
     result = await redis.eval(
         _ACQUIRE_LUA,
-        3,
+        5,
         ONLINE_ZSET,
         WEBSOCKET_ACTIVE_KEY,
+        WEBSOCKET_OPENED_KEY,
+        WEBSOCKET_CONN_KEY,
         f"{WEBSOCKET_USER_KEY_PREFIX}{user_id}",
         connection_id,
         now,
         now + PRESENCE_TTL_SECONDS,
         WEBSOCKET_MAX_CONNECTIONS,
         user_id,
+        WEBSOCKET_USER_KEY_PREFIX,
     )
     return (connection_id if result == 1 else None, int(result))
 
 
 async def refresh_connection(redis: Redis, user_id: str, connection_id: str) -> None:
     expires_at = time() + PRESENCE_TTL_SECONDS
-    await redis.zadd(ONLINE_ZSET, {user_id: expires_at})
-    await redis.zadd(WEBSOCKET_ACTIVE_KEY, {connection_id: expires_at})
+    await redis.eval(
+        _REFRESH_LUA,
+        3,
+        ONLINE_ZSET,
+        WEBSOCKET_ACTIVE_KEY,
+        f"{WEBSOCKET_USER_KEY_PREFIX}{user_id}",
+        expires_at,
+        user_id,
+        connection_id,
+        PRESENCE_TTL_SECONDS,
+    )
 
 
 async def release_connection(redis: Redis, user_id: str, connection_id: str) -> None:
     await redis.eval(
         _RELEASE_LUA,
-        3,
+        5,
         ONLINE_ZSET,
         f"{WEBSOCKET_USER_KEY_PREFIX}{user_id}",
         WEBSOCKET_ACTIVE_KEY,
+        WEBSOCKET_OPENED_KEY,
+        WEBSOCKET_CONN_KEY,
         connection_id,
         user_id,
     )

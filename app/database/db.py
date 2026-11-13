@@ -2,6 +2,7 @@ from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.database.models import Base
+from app.utility.update_feed_cache import update_feed_cache
 from app.utility.config import settings
 
 engine = create_async_engine(settings.database_url, pool_pre_ping=True)
@@ -39,10 +40,30 @@ def _add_missing_avatar_columns(connection) -> None:
 
 
 async def init_db() -> None:
-    """Ensure the PostgreSQL schema exists."""
+    """Create SQL tables and move legacy comments into LMDB."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_add_missing_avatar_columns)
+        has_legacy_comments = await conn.run_sync(
+            lambda connection: inspect(connection).has_table("comments")
+        )
+        if has_legacy_comments:
+            result = await conn.stream(
+                text(
+                    "SELECT seq, comment_id, update_id, reply_to, at_user, "
+                    "user_id, media, nickname, avatar, text "
+                    "FROM comments ORDER BY seq"
+                )
+            )
+            batch = []
+            async for row in result.mappings():
+                batch.append(dict(row))
+                if len(batch) == 1000:
+                    await update_feed_cache.import_legacy_comments(batch)
+                    batch.clear()
+            if batch:
+                await update_feed_cache.import_legacy_comments(batch)
+            await conn.execute(text("DROP TABLE comments"))
 
 
 async def check_db() -> None:

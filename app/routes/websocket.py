@@ -16,6 +16,7 @@ from app.routes.message import (
 	stream_key,
 	stream_tail_id,
 	try_acquire_connection,
+	PRESENCE_TTL_SECONDS,
 	WEBSOCKET_ADMISSION_DELAY_SECONDS,
 )
 from app.utility._redis import get_redis_client
@@ -26,6 +27,12 @@ router = APIRouter(prefix="", tags=["messages"])
 # How long the inbound reader waits on XREAD before looping. Must stay under
 # the shared client's socket_timeout (60s) so a reply always arrives in time.
 STREAM_BLOCK_MS = 1000
+
+# How often a socket checks that it still owns its connection lease. The
+# server drops older sockets instead of refusing new ones at the cap, and a
+# dropped socket finds out here. Half a lease keeps detection well inside the
+# TTL a replacement socket runs on.
+LEASE_CHECK_SECONDS = max(2.0, PRESENCE_TTL_SECONDS / 2)
 
 
 def websocket_token(websocket: WebSocket) -> str | None:
@@ -99,8 +106,9 @@ async def message_websocket(websocket: WebSocket):
 
 	connection_id, acquire_result = await try_acquire_connection(redis, user_id)
 	if not connection_id:
-		reason = "Maximum connections reached" if acquire_result == -1 else "Already connected elsewhere"
-		await websocket.close(code=1013 if acquire_result == -1 else 1009, reason=reason)
+		# Only reachable when Redis state has drifted; normally the acquire
+		# script drops the oldest sockets to make room instead.
+		await websocket.close(code=1013, reason="Maximum connections reached")
 		return
 
 	outbox: asyncio.Queue = asyncio.Queue()
@@ -137,6 +145,24 @@ async def message_websocket(websocket: WebSocket):
 			result = await deliver_message(message, user_id, redis)
 			await websocket.send_json({"message_sent": result})
 
+	async def watchdog() -> None:
+		"""Close this socket when it loses its connection lease.
+
+		At the cap the server drops the longest-lived sockets to make room
+		for new ones, and a socket the same user opens elsewhere displaces
+		this one. The loser is not told directly: it finds its user key now
+		names another connection and closes itself.
+		"""
+		user_key = f"websocket:user:{user_id}"
+		while True:
+			await asyncio.sleep(LEASE_CHECK_SECONDS)
+			if await redis.get(user_key) != connection_id:
+				try:
+					await websocket.close(code=1013, reason="Connection replaced")
+				except Exception:
+					pass  # already closing; the normal teardown takes over
+				return
+
 	try:
 		# Pin the stream cursor before reading the backlog, so anything that
 		# lands mid-flush is still replayed by the live reader. The overlap may
@@ -150,6 +176,7 @@ async def message_websocket(websocket: WebSocket):
 			asyncio.create_task(reader()),
 			asyncio.create_task(_pump_inbound(redis, user_id, connection_id, cursor, outbox)),
 			asyncio.create_task(writer()),
+			asyncio.create_task(watchdog()),
 		]
 		await asyncio.gather(*tasks)
 	except WebSocketDisconnect:

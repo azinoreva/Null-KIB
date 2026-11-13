@@ -91,12 +91,16 @@ rules = {
     # Destructive, but it only ever removes the caller's own post, so it
     # cannot lock anyone else out; still tighter than posting.
     "/api/delete_update":                                   "10-1_30-5_60-15",
-    "/api/get_updates":                                     "30-1_100-5",
-    "/api/check_comments":                                  "30-1_100-5",
+    "/api/get_updates/{num}":                               "30-1_100-5",
+    "/api/get_updates/category/{category}/{num}":           "10-1_100-5",
+    "/api/get_updates/hashtags/{hashtags}/{num}":           "30-1_100-5",
+    "/api/get_updates/user/{user_id}/{num}":                "30-1_100-5",
+    "/api/check_comments/{update_id}":                      "30-1_100-5",
     "/api/check_update_progress":                           "30-1_100-5",
     "/api/mark_update_read":                                "30-1_100-5",
     "/api/comment_to_post":                                 "20-1_60-5_100-30",
     "/api/comment_to_comment":                              "20-1_60-5_100-30",
+    "/api/delete_comment":                                  "10-1_30-5_60-15",
     # Long-lived SSE. The limit here is really a connection-flood guard, so it
     # counts stream opens rather than message volume.
     "/api/updates/subscribe":                               "10-1_30-5",

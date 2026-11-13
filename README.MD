@@ -168,7 +168,6 @@ The tables, created by Alembic in production (`init_db.create_all` also patches 
 | `inbox` | One row per (recipient, message): what each user has not acknowledged | PK `seq`, unique `(recipient_id, message_id)`, index `(recipient_id, seq)`, FK → `message_bodies` **ON DELETE CASCADE** |
 | `peers` | Cached federation directory | PK `server_id`, `server_url`, `public_key`, `last_seen` |
 | `updates` | Public posts, their annotation, **and** their four counters (views, likes, follows, dislikes) | PK `seq`, unique `update_id`, indexes on `(annotated, seq)`, `(annotated, category, seq)`, `(annotated, hashtag, seq)`, `(user_id, seq)`, `expires_at` |
-| `comments` | Comments and replies | PK `seq`, unique `comment_id`, FK `update_id` → `updates` **CASCADE** |
 | `update_views` | "This user has viewed this update" markers | Composite PK `(update_id, user_id)`, FK **CASCADE** |
 | `banned_users` | The durable ban list (Redis mirrors the user_ids) | PK `user_id` |
 | `reported_posts` | One report per (post, reporter); user-submitted, waiting for admin review | Composite PK `(update_id, reporter)`, FK `update_id` **CASCADE** |
@@ -177,14 +176,15 @@ The tables, created by Alembic in production (`init_db.create_all` also patches 
 **Why `body_id` is server-generated:** the client-supplied `messageId` is only unique per
 sender. Using it as a shared key would let one sender overwrite another's message body.
 
-**Expiry.** Only `updates` and `message_bodies` have `expires_at`. Children are removed by
-`ON DELETE CASCADE`, so the sweeper runs just two `DELETE` statements per minute. Reads always
+**Expiry.** Only `updates` and `message_bodies` have `expires_at`. SQL children are removed by
+`ON DELETE CASCADE`; the sweeper also removes LMDB comments for expired updates. Reads always
 filter `expires_at > now`, so an expired-but-unswept row is never served.
 
 | Data | Lifetime |
 |---|---|
 | Message bodies and inbox rows | 7 days from delivery, or until acknowledged by every recipient |
-| Updates (and their comments, views) | `UPDATE_EXPIRATION` (default 7 days) from the last annotation **or comment**; active threads keep their post alive |
+| Updates and views | `UPDATE_EXPIRATION` (default 7 days) from the last annotation **or comment**; active threads keep their post alive |
+| Update comments | LMDB list keyed by update ID; removed when the update is deleted or expires |
 
 ### 4.2 Redis (ephemeral)
 
@@ -199,7 +199,7 @@ filter `expires_at > now`, so an expired-but-unswept row is never served.
 | OTP/SMS limiter | `sms:limit:phone:*`, `sms:limit:ip:*` | 10 min / 1 h |
 | Live delivery stream | `stream:messages:{user_id}` | Capped at ≈ 1,000 entries |
 | Presence | `online:users` (zset of lease expiries) | Pruned by score |
-| WebSocket caps | `websocket:active`, `websocket:user:{id}`, `websocket:admission`, `federation:ws:admission` | Lease / window |
+| WebSocket caps | `websocket:active`, `websocket:opened`, `websocket:conn`, `websocket:user:{id}`, `websocket:admission`, `federation:ws:admission` | Lease / connect time / window |
 | Federation REST window | `s2s:rest:{server_id}` | 2 × window |
 | Federation socket claim | `s2s:ws:{server_id}` | 2 × idle timeout |
 | Replay nonces | `s2s:nonce:{sender_id}` | `FEDERATION_NONCE_TTL_SECONDS` |
@@ -362,11 +362,14 @@ These are read directly with `os.environ`, outside `Settings`.
 |---|---|---|
 | `PROTOCOL_VERSION` | `1` | Stamped on every emitted message |
 | `PRESENCE_TTL_SECONDS` | `20` | User presence lease |
-| `WEBSOCKET_MAX_CONNECTIONS` | `1000` | Global cap on user sockets |
+| `WEBSOCKET_MAX_CONNECTIONS` | `1000` | Global cap on user sockets. At the cap the **oldest** sockets are dropped to make room; new sockets are not refused |
 | `WEBSOCKET_ADMISSION_LIMIT` | `100` | Socket opens allowed per window |
 | `WEBSOCKET_ADMISSION_WINDOW_SECONDS` | `10` | That window |
 | `WEBSOCKET_ADMISSION_DELAY_SECONDS` | `0.1` | Random jitter before admission, to smooth reconnect storms |
+| `FEDERATION_WS_ADMISSION_LIMIT` | `1000` | Inbound link-socket opens allowed per window |
 | `UPDATE_EXPIRATION` | `604800` | Update lifetime in seconds |
+| `UPDATE_CACHE_DIR` | `data/update_cache` | LMDB environment directory for sequence-bucket feeds |
+| `UPDATE_CACHE_MAP_SIZE` | `524288000` | Maximum LMDB cache size in bytes (500 MiB) |
 | `MEDIA_URL` | `https://media.null.com` | Media server base URL |
 | `MAX_MEDIA_SIZE` | `1073741824` | Largest upload a token may be issued for (bytes) |
 | `HOURS_MEDIA_TYPES` | *(empty)* | Comma-separated media types that get 48 h tokens instead of 24 h |
@@ -534,13 +537,16 @@ reconnect (the stream cursor is pinned *before* the backlog flush so nothing is 
 cannot be set.
 
 Admission, in order: per-window admission limit → token present → token valid → accept →
-single-connection lease → global connection cap.
+connection lease. The socket is never refused for being too many: when the global cap is
+full the **longest-lived** sockets are dropped to make room, and a socket opened for a user
+who is already connected **displaces** the older one. A dropped socket notices it lost its
+lease within `PRESENCE_TTL_SECONDS / 2` and closes itself.
 
 | Rejection | Where | What the client sees |
 |---|---|---|
 | Admission limit, missing token, invalid token | Before `accept` | Handshake refused (HTTP 403 at the ASGI layer); the reason is only in server logs |
-| Already connected elsewhere | After `accept` | Close code **1009** |
-| Global cap reached | After `accept` | Close code **1013** |
+| Global cap un-clearable (Redis drift only) | After `accept` | Close code **1013** |
+| Displaced by a newer connection | After `accept` | Close code **1013** ("Connection replaced") |
 
 **Frames from the client**
 
@@ -645,7 +651,7 @@ sequenceDiagram
     N->>S: POST /api/annotation
     S->>D: set category, labels, annotated true
     N->>S: POST /api/updates/ack
-    U->>S: POST /api/get_updates
+    U->>S: GET /api/get_updates/category/politics/{seq_bucket}
     S-->>U: annotated posts, newest first
 ```
 
@@ -665,24 +671,40 @@ The author is taken from the token and stored server-side. The response includes
 `annotated: false`, and `expires` — **the lifetime in seconds**, not an absolute timestamp. If the
 annotator-queue write fails, the row is deleted so no post is stranded.
 
-### 10.2 The feed — `POST /api/get_updates`
+### 10.2 The feed — GET `/api/get_updates/...`
 
-| Field | Meaning |
+`num` is the inclusive upper bound of a 100-sequence bucket: `/api/get_updates/200`
+returns rows whose database sequence is 101–200. It must be 0 or a positive multiple of 100.
+Use `0` to request the oldest available bucket. If the requested bucket has no matching posts,
+the response falls back to the oldest bucket with matching posts.
+
+| Route | Filter |
 |---|---|
-| `category` | One category |
-| `categories` | Up to 50 categories |
-| `hashtags` | Up to 10 hashtags, each ≤ 20 chars |
-| `user_ids` | Up to 100 authors |
-| `before` | **Offset** (not a timestamp), 0–500 |
-| `limit` | Page size, default 20, max 500 |
+| `GET /api/get_updates/{num}` | All updates in the bucket |
+| `GET /api/get_updates/category/{category}/{num}` | One category |
+| `GET /api/get_updates/hashtags/{hashtags}/{num}` | One hashtag |
+| `GET /api/get_updates/user/{user_id}/{num}` | One user ID (32–36 characters) |
 
-Exactly one filter applies, in this precedence: `category` → `categories` → `hashtags` → `user_ids`
-→ none (everything). Results are **annotated posts only, newest first**, one query. Each item:
-`update_id, nickname, media, text, category, hashtag, annotated, annotations, safety`. The author id
-is deliberately **not** exposed in the feed.
+These are separate paths so each filter remains one path parameter and is unambiguous to the
+router and CDN. Results are newest first and each item has the same document structure as the
+update feed, including `seq`, `user_id`, `categories`, `annotations`, and `safety`. Every route
+returns an object with `updates` and `next_num`, for example:
 
-Offsets shift as new posts arrive, so a client paging a live feed can see a repeat. Offsets above
-500 are rejected.
+```json
+{"updates": [{"seq": 5501}], "next_num": 5600}
+```
+
+`next_num` is always rounded up to the inclusive 100-sequence bucket upper bound. For example,
+if the oldest matching sequence is 5433, the fallback returns the 5401–5500 bucket and
+`next_num: 5500`; if it is 5501, it returns the 5501–5600 bucket and `next_num: 5600`.
+If there are no matching posts at all, `updates` is empty and `next_num` is 0.
+
+The server checks `UPDATE_CACHE_DIR` first (default `data/update_cache`), an LMDB environment
+directory. Cache entries are keyed by feed filter and requested bucket, and store the complete
+response, including empty results and the actual bucket used by a fallback.
+Updates refresh only matching cached filters in their sequence bucket. Cache entries are also
+reloaded when their earliest update expires. Responses allow shared CDN caching for 120 seconds;
+each full URL is a distinct CDN cache key.
 
 `POST /api/get_update` with `{ "update_id": "…" }` returns one document in the same shape — used by
 the client to resolve a reposted post that isn't in its local cache. Missing or expired posts are a
@@ -704,7 +726,8 @@ time and compared against the token subject, so the author id is never exposed t
 | Deleted (author, or admin token) | 200 `{"update_id": "…", "deleted": true}` |
 
 The route takes either an access token or an admin token. The row is deleted in one statement; its
-categories, comments, views and reports go with it through `ON DELETE CASCADE`. If the post was
+categories, views and reports go with it through `ON DELETE CASCADE`, and its LMDB comment list is
+removed as well. If the post was
 still in the annotator queue, its stream entries are dropped so no annotator labels a post that no
 longer exists. Deletion is rate-limited like posting (§14.2).
 
@@ -712,12 +735,16 @@ longer exists. Deletion is rate-limited like posting (§14.2).
 
 | Route | Behaviour |
 |---|---|
-| `POST /api/comment_to_post` | Top-level comment. Extends the post's expiry. 404 if the post is missing/expired. |
-| `POST /api/comment_to_comment` | Requires `reply_to`, which must be a comment **on the same update**. Extends the post's expiry. |
-| `POST /api/check_comments?update_id=…` | All comments and replies, oldest first. |
+| `POST /api/comment_to_post` | Appends a top-level comment to the update's LMDB comment list. Extends the post's expiry. |
+| `POST /api/comment_to_comment` | Requires `reply_to` to identify a comment on the same update. Appends the reply to that update's LMDB list. |
+| `GET /api/check_comments/{update_id}` | Reads comments from LMDB, oldest first. CDN cache lifetime: 120 seconds. |
+| `POST /api/delete_comment` | Body: `{update_id, comment_id}`. Only the comment's author may delete it. |
 
 Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "text" }`. Responses include
 `comment_id`, `user_id`, `reply_to` and `at_user`, so replies keep their parent.
+Comments are stored in LMDB, keyed by update ID; PostgreSQL is no longer the comment store. On
+startup, any existing PostgreSQL comments are copied to LMDB and the legacy `comments` table is
+dropped. Deleting an update (including expiration cleanup) also removes its LMDB comment list.
 
 ### 10.5 Progress and interaction
 
@@ -844,12 +871,16 @@ All paths are under `/api` unless noted. "Rule" is the key in `app/rules.py`.
 | `POST` | `/presence` | user | Online state for ≤ 100 users |
 | `WS` | `/messages/ws` | user token | Live messaging |
 | `POST` | `/updates` | user | Publish an update |
-| `POST` | `/get_updates` | user | Feed query |
+| `GET` | `/get_updates/{num}` | public | Sequence-bucket feed query with URL filters |
+| `GET` | `/get_updates/category/{category}/{num}` | public | One category, sequence bucket |
+| `GET` | `/get_updates/hashtags/{hashtags}/{num}` | public | One hashtag, sequence bucket |
+| `GET` | `/get_updates/user/{user_id}/{num}` | public | One user's updates (ID 32–36 characters), sequence bucket |
 | `POST` | `/get_update` | user | Single update by id |
 | `POST` | `/delete_update` | user or admin | Delete an update (author, or admin for any post) |
 | `POST` | `/comment_to_post` | user | Comment |
 | `POST` | `/comment_to_comment` | user | Reply |
-| `POST` | `/check_comments?update_id=` | user | Read comments |
+| `GET` | `/check_comments/{update_id}` | public | Read comments |
+| `POST` | `/delete_comment` | user | Delete own comment |
 | `POST` | `/check_update_progress?update_id=` | user | Read counters |
 | `POST` | `/mark_update_read` | user | View / like / follow / dislike |
 | `POST` | `/send-media`, `/receive_media` | user | Signed media URLs *(router must be mounted, see gaps)* |
@@ -884,7 +915,7 @@ Every response carries an `x-request-id` header (a supplied value is honoured on
 | Ack body | 100 ids | 422 |
 | Presence query | 100 ids | 422 |
 | Live stream per user | ≈ 1,000 entries | trimmed |
-| User WebSocket | 1 per user, `WEBSOCKET_MAX_CONNECTIONS` total | 1009 / 1013 |
+| User WebSocket | 1 per user, `WEBSOCKET_MAX_CONNECTIONS` total; new sockets displace the oldest | 1013 |
 
 The global 20,000-byte cap applies to **every** HTTP body, including media routes.
 
@@ -897,7 +928,7 @@ denied. Denial returns `429 {"detail":"Too many requests"}` after a deliberate d
 `min((stage+1)·1.5, 6)` seconds. Counters are atomic (a Redis Lua script) and shared by all workers.
 
 Key rules: `/api/message` `60-1_300-5_1000-30` · `/api/messages` `60-1_200-5_500-30` ·
-`/api/updates` `10-1_30-5_60-15` · `/api/get_updates` `30-1_100-5` · `/api/get_update`
+`/api/updates` `10-1_30-5_60-15` · `/api/get_updates/...` `30-1_100-5` · `/api/get_update`
 `30-1_100-5` · admin and annotator login
 `5-1_10-5_20-15` · `/api/federation/messages` `600-1_3000-5_10000-30`.
 
@@ -1009,7 +1040,7 @@ key, garbage input).
 |---|---|
 | Inbox | Two recipients share one body; ack by one keeps it, ack by both removes it; duplicate `messageId` adds no rows; one user cannot ack another's |
 | Updates | Newest-first order; annotate twice keeps counters; one view per user; comment extends expiry; reply to a comment on another post is rejected |
-| Cascade | Expired update removes its comments and views; expired body removes inbox rows |
+| Cleanup | Expired updates remove SQL views by cascade and their LMDB comment lists; expired bodies remove inbox rows |
 | Peers | Merge never deletes; concurrent refresh survives an insert race; cache clears on refresh |
 | Federation | Stale timestamp, replayed nonce, bad signature, unknown sender all rejected |
 | Auth | Challenge works once; wrong token types rejected by each dependency |
@@ -1069,8 +1100,8 @@ production.
 | Sign-in returns 401 "Invalid or expired challenge" | Challenge older than 60 s, or already used. Start again at step 1. |
 | Admin login always 401 | `ADMIN_USERNAME`/`ADMIN_PASSWORD` unset in the environment. |
 | WebSocket handshake refused (403) | Admission limit, or missing/invalid/wrong-type token. Use an **access** token. |
-| WebSocket closes with 1009 | The user already has a live socket (or a stale lease; wait ≤ 20 s). |
-| WebSocket closes with 1013 | Global cap reached; raise `WEBSOCKET_MAX_CONNECTIONS`. |
+| WebSocket closes with 1009 | No longer used for the message socket: an existing socket is now displaced instead of the new one refused. |
+| WebSocket closes with 1013 | This socket was displaced by a newer connection (dropped to make room at `WEBSOCKET_MAX_CONNECTIONS`), or the cap could not be cleared. Reconnect; raise the cap only if displacement churn is too high. |
 | `GET /api/messages` is empty | Already acknowledged, expired (7 days), wrong token subject, or sender targeted another `serverId`/user. |
 | Federated messages never arrive | Check the sender's peer row, `serverUrl`, public-key encoding, clock skew, a reused nonce, and that the sender signs with the key the directory publishes. |
 | Peer lookups fail right after adding a peer | Up to 60 s per-worker cache; wait, or restart. |

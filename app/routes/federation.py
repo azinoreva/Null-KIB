@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
@@ -26,6 +27,14 @@ HANDSHAKE_TIMEOUT_SECONDS = 10
 # enforced here. Deliberately its own key: peer sockets and user sockets are
 # different populations and should not eat one another's budget.
 WS_ADMISSION_KEY = "federation:ws:admission"
+
+# Admission budget for inbound link sockets, from the environment like the
+# user-facing websocket's caps. This is a rate (opens per window), not a
+# concurrency cap: peer links are bounded by the peer count and a fresh dial
+# already replaces a peer's stale socket.
+FEDERATION_WS_ADMISSION_LIMIT = int(
+    os.environ.get("FEDERATION_WS_ADMISSION_LIMIT", "1000")
+)
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +190,7 @@ async def federation_websocket(websocket: WebSocket):
     sender_hint = websocket.headers.get("x-federation-sender", "")
 
     # Admission cap, same sliding-window pattern as the user-facing websocket.
-    if not await admit_connection(redis, key=WS_ADMISSION_KEY, limit=1000):
+    if not await admit_connection(redis, key=WS_ADMISSION_KEY, limit=FEDERATION_WS_ADMISSION_LIMIT):
         await websocket.close(code=1013, reason="Connection rate limited")
         return
 

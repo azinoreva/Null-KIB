@@ -24,6 +24,7 @@ from app.database.db import check_db, get_db, close_db, init_db
 from app.utility.bans import load_bans_into_redis
 from app.database.sweeper import stop_sweeper, start_sweeper
 from app.routes.media import start_media_worker, stop_media_worker
+from app.utility.update_feed_cache import update_feed_cache
 
 
 class CustomTimeoutException(Exception):
@@ -380,6 +381,7 @@ def create_app() -> FastAPI:
         # shutdown, before close_redis
         await stop_media_worker()
         await stop_sweeper()
+        update_feed_cache.close()
         await close_db()
         await close_redis()
         logger.info("Shutdown: Redis connection closed")

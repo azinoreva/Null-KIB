@@ -1,10 +1,18 @@
 import json
 import os
 import time
-from typing import AsyncGenerator
+from typing import Annotated, AsyncGenerator
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Path as PathParam,
+    Request,
+    Response,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
@@ -14,17 +22,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.db import SessionLocal, get_db
-from app.database.models import Comment as CommentRow
 from app.database.models import ReportPost as ReportPostRow
 from app.database.models import Update, UpdateCategory, UpdateView
 from app.models.updates import (
     AcknowledgeUpdate,
     AllComments,
+    Categories,
     Comment,
     CommentResponse,
+    DeleteComment,
     MarkUpdateRead,
     RequestUpdate,
-    RequestUpdates,
     SentAnnotations,
     DeleteUpdate,
     UpdateProgress,
@@ -39,6 +47,13 @@ from app.utility.auth import (
     require_user_or_admin_auth,
 )
 from app.utility.bans import is_banned
+from app.utility.update_feed_cache import (
+    BUCKET_SIZE,
+    FeedFilters,
+    FeedRecordState,
+    round_bucket_upper,
+    update_feed_cache,
+)
 
 router = APIRouter(prefix="", tags=["messages"])
 
@@ -60,8 +75,7 @@ def _feed_doc(row: Update, categories: list[str]) -> dict:
     # Same shape the Redis document had.
     return {
         "update_id": row.update_id,
-        # The seq is the pagination cursor: the client sends the lowest seq it
-        # has seen back as `before`, so it has to travel with every row.
+        # The sequence identifies the fixed 100-row cache bucket.
         "seq": row.seq,
         "nickname": row.nickname,
         "avatar": row.avatar,
@@ -93,18 +107,92 @@ async def _categories_for(
     return grouped
 
 
-def _comment_response(row: CommentRow) -> CommentResponse:
-    return CommentResponse(
-        update_id=row.update_id,
-        comment_id=row.comment_id,
-        media=row.media,
+def _comment_response(row: dict) -> CommentResponse:
+    return CommentResponse.model_validate(row)
+
+
+async def _feed_record_state(
+    db: AsyncSession, row: Update, categories: list[str] | None = None
+) -> FeedRecordState:
+    if categories is None:
+        grouped = await _categories_for(db, [row.update_id])
+        categories = grouped.get(row.update_id, [])
+    return FeedRecordState(
+        seq=row.seq,
         user_id=row.user_id,
-        nickname=row.nickname,
-        avatar=row.avatar,
-        text=row.text,
-        reply_to=row.reply_to,
-        at_user=row.at_user,
+        hashtag=row.hashtag,
+        categories=tuple(categories),
     )
+
+
+async def _load_feed(
+    db: AsyncSession, filters: FeedFilters, upper_seq: int
+) -> tuple[dict[str, list[dict] | int], int | None, int | None]:
+    now = int(time.time())
+    base_query = select(Update).where(_live(now))
+    if filters.category:
+        base_query = base_query.where(
+            Update.update_id.in_(
+                select(UpdateCategory.update_id).where(
+                    UpdateCategory.category == filters.category
+                )
+            )
+        )
+    elif filters.categories:
+        base_query = base_query.where(
+            Update.update_id.in_(
+                select(UpdateCategory.update_id).where(
+                    UpdateCategory.category.in_(filters.categories)
+                )
+            )
+        )
+    elif filters.hashtags:
+        base_query = base_query.where(Update.hashtag.in_(filters.hashtags))
+    elif filters.user_ids:
+        base_query = base_query.where(Update.user_id.in_(filters.user_ids))
+
+    rows = []
+    if upper_seq != 0:
+        query = base_query.where(
+            Update.seq > upper_seq - BUCKET_SIZE,
+            Update.seq <= upper_seq,
+        )
+        result = await db.execute(query.order_by(Update.seq.desc()))
+        rows = list(result.scalars())
+
+    if upper_seq == 0 or not rows:
+        oldest = await db.execute(
+            base_query.with_only_columns(Update.seq)
+            .order_by(Update.seq)
+            .limit(1)
+        )
+        oldest_seq = oldest.scalar_one_or_none()
+        if oldest_seq is None:
+            return {"updates": [], "next_num": 0}, None, None
+        upper_seq = round_bucket_upper(oldest_seq)
+        fallback_query = base_query.where(
+            Update.seq > upper_seq - BUCKET_SIZE,
+            Update.seq <= upper_seq,
+        ).order_by(Update.seq.desc())
+        fallback = await db.execute(fallback_query)
+        rows = list(fallback.scalars())
+
+    grouped = await _categories_for(db, [row.update_id for row in rows])
+    docs = [_feed_doc(row, grouped.get(row.update_id, [])) for row in rows]
+    expires_at = min((row.expires_at for row in rows), default=None)
+    data_upper_seq = upper_seq if rows else None
+    return {"updates": docs, "next_num": upper_seq}, expires_at, data_upper_seq
+
+
+async def _refresh_feed_cache(
+    db: AsyncSession, records: list[FeedRecordState]
+) -> None:
+    async def loader(
+        filters: FeedFilters, upper_seq: int
+    ) -> tuple[dict[str, list[dict] | int], int | None, int | None]:
+        return await _load_feed(db, filters, upper_seq)
+
+    await update_feed_cache.refresh_affected(records, loader)
 
 
 # ---------------------------------------------------------------------------
@@ -120,19 +208,18 @@ async def _create_update(
     """
     update_id = str(uuid4())
 
-    db.add(
-        Update(
-            update_id=update_id,
-            user_id=user_id,
-            nickname=updates.nickname,
-            avatar=updates.avatar or "",
-            text=updates.text,
-            media=updates.media,
-            hashtag=updates.hashtag if updates.hashtag else None,
-            annotated=False,
-            expires_at=int(time.time()) + expiration,
-        )
+    row = Update(
+        update_id=update_id,
+        user_id=user_id,
+        nickname=updates.nickname,
+        avatar=updates.avatar or "",
+        text=updates.text,
+        media=updates.media,
+        hashtag=updates.hashtag if updates.hashtag else None,
+        annotated=False,
+        expires_at=int(time.time()) + expiration,
     )
+    db.add(row)
     for category in updates.categories:
         db.add(UpdateCategory(update_id=update_id, category=category.value))
     await db.commit()
@@ -146,6 +233,9 @@ async def _create_update(
             await db.commit()
             raise
 
+    await _refresh_feed_cache(
+        db, [await _feed_record_state(db, row, [c.value for c in updates.categories])]
+    )
     return update_id
 
 
@@ -169,7 +259,10 @@ async def write_user_updates(
         )
 
     update_id = await _create_update(db, redis, user_id, updates)
-
+    await redis.lpush("task_queue", {
+        "func": "annotate_this",
+        "arg": update_id
+    })
     return UpdatesResponse(
         update_id=update_id,
         user_id=user_id,
@@ -206,11 +299,11 @@ async def delete_update(
     now = int(time.time())
 
     result = await db.execute(
-        select(Update.user_id).where(
+        select(Update).where(
             Update.update_id == payload.update_id, _live(now)
         )
     )
-    row = result.first()
+    row = result.scalar_one_or_none()
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired"
@@ -219,247 +312,94 @@ async def delete_update(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Not the author of this update"
         )
+    old_state = await _feed_record_state(db, row)
 
     await db.execute(
         delete(Update).where(Update.update_id == payload.update_id)
     )
     await db.commit()
+    await update_feed_cache.delete_comments_for_update(payload.update_id)
+    await _refresh_feed_cache(db, [old_state])
 
-    # Best effort: drop any queue entries still pointing at the deleted post.
-    # The SSE loop already acks-and-deletes entries whose row is gone, so a
-    # failure here only adds one harmless no-op cycle for the annotator.
-    try:
-        entries = await redis.xrange(ANNOTATOR_STREAM_KEY, min="-", max="+")
-        dead = [
-            entry_id
-            for entry_id, fields in entries
-            if fields.get("update_id") == payload.update_id
-        ]
-        if dead:
-            await redis.xdel(ANNOTATOR_STREAM_KEY, *dead)
-    except Exception:
-        pass
+
 
     return {"update_id": payload.update_id, "deleted": True}
 
 
-# ---------------------------------------------------------------------------
-# Annotator queue (Redis stream; bodies come from SQL)
-# ---------------------------------------------------------------------------
-
-async def _ensure_annotator_group(redis: Redis) -> None:
-    try:
-        await redis.xgroup_create(
-            ANNOTATOR_STREAM_KEY,
-            ANNOTATOR_GROUP,
-            id="0-0",
-            mkstream=True,
-        )
-    except ResponseError as exc:
-        if "BUSYGROUP" not in str(exc):
-            raise
-
-
-@router.get("/updates/subscribe")
-async def subscribe_updates(
-    request: Request,
-    annotator: dict = Depends(require_annotator_auth),
-    redis: Redis = Depends(get_redis_client),
-):
-    await _ensure_annotator_group(redis)
-    consumer = annotator["sub"]
-
-    async def event_generator() -> AsyncGenerator[str, None]:
-        pending_cursor = "0-0"
-        while not await request.is_disconnected():
-            if pending_cursor != ">":
-                entries = await redis.xreadgroup(
-                    ANNOTATOR_GROUP,
-                    consumer,
-                    {ANNOTATOR_STREAM_KEY: pending_cursor},
-                    count=20,
-                )
-                pending_cursor = ">"
-            else:
-                entries = await redis.xreadgroup(
-                    ANNOTATOR_GROUP,
-                    consumer,
-                    {ANNOTATOR_STREAM_KEY: ">"},
-                    count=20,
-                    block=15000,
-                )
-            if not entries:
-                yield ": keepalive\n\n"
-                continue
-
-            batch = [
-                (stream_id, fields["update_id"])
-                for _, stream_entries in entries
-                for stream_id, fields in stream_entries
-            ]
-            if not batch:
-                continue
-
-            # One query for the whole batch. The session is closed before we
-            # yield, so a slow SSE client never holds a database connection.
-            async with SessionLocal() as db:
-                result = await db.execute(
-                    select(Update).where(
-                        Update.update_id.in_([uid for _, uid in batch]),
-                        _live(int(time.time())),
-                    )
-                )
-                rows = {row.update_id: row for row in result.scalars()}
-                grouped = await _categories_for(
-                    db, [row.update_id for row in rows.values()]
-                )
-
-            for stream_id, update_id in batch:
-                row = rows.get(update_id)
-                if row is None:
-                    await redis.xack(ANNOTATOR_STREAM_KEY, ANNOTATOR_GROUP, stream_id)
-                    await redis.xdel(ANNOTATOR_STREAM_KEY, stream_id)
-                    continue
-
-                payload = {
-                    "update_id": row.update_id,
-                    "user_id": row.user_id,  # new: lets the annotator fill SentAnnotations
-                    "nickname": row.nickname,
-                    "media": row.media,
-                    "text": row.text,
-                    "categories": grouped.get(row.update_id, []),
-                    "hashtag": row.hashtag,
-                }
-                yield (
-                    f"id: {stream_id}\n"
-                    f"event: update\n"
-                    f"data: {json.dumps(payload)}\n\n"
-                )
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-@router.post("/updates/ack")
-async def acknowledge_update(
-    payload: AcknowledgeUpdate,
-    annotator: dict = Depends(require_annotator_auth),
-    redis: Redis = Depends(get_redis_client),
-):
-    stream_entries = await redis.xrange(ANNOTATOR_STREAM_KEY, min="-", max="+")
-    stream_id = next(
-        (
-            entry_id
-            for entry_id, fields in stream_entries
-            if fields.get("update_id") == payload.update_id
-        ),
-        None,
-    )
-    if stream_id is None:
-        return {"acknowledged": False}
-
-    await redis.xack(ANNOTATOR_STREAM_KEY, ANNOTATOR_GROUP, stream_id)
-    await redis.xdel(ANNOTATOR_STREAM_KEY, stream_id)
-    return {"acknowledged": True, "update_id": payload.update_id}
-
-
-@router.post("/annotation")
-async def add_annotations(
-    payload: SentAnnotations,
-    annotator: dict = Depends(require_annotator_auth),
-    db: AsyncSession = Depends(get_db),
-):
-    # One UPDATE does the existence check, the edit and the TTL refresh.
-    # payload.user_id is ignored: the author was fixed when the post was made.
-    now = int(time.time())
-    result = await db.execute(
-        sql_update(Update)
-        .where(Update.update_id == payload.update_id, _live(now))
-        .values(
-            annotated=True,
-            annotations=[a.model_dump() for a in payload.annotations],
-            # `safety` is a list of flags, so each one is dumped on its own.
-            safety=[flag.model_dump() for flag in payload.safety],
-            expires_at=now + expiration,
-        )
-    )
-    if result.rowcount == 0:
+async def _cached_feed_response(
+    response: Response,
+    db: AsyncSession,
+    num: int,
+    filters: FeedFilters,
+) -> dict[str, list[dict] | int]:
+    if num < 0 or (num != 0 and num % BUCKET_SIZE != 0):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"num must be 0 or a positive multiple of {BUCKET_SIZE}",
         )
-    # The annotator refines the poster's tags: replace the junction rows with
-    # the distinct categories it scored.
-    categories = sorted({annotation.category.value for annotation in payload.annotations})
-    await db.execute(
-        delete(UpdateCategory).where(UpdateCategory.update_id == payload.update_id)
+    filters = filters.normalized()
+    response.headers["Cache-Control"] = (
+        "public, max-age=0, s-maxage=120, must-revalidate"
     )
-    if categories:
-        await db.execute(
-            insert(UpdateCategory),
-            [
-                {"update_id": payload.update_id, "category": category}
-                for category in categories
-            ],
-        )
-    await db.commit()
-    return {"message": "Updated"}
+
+    async def loader(
+        selected_filters: FeedFilters, upper_seq: int
+    ) -> tuple[dict[str, list[dict] | int], int | None, int | None]:
+        return await _load_feed(db, selected_filters, upper_seq)
+
+    return await update_feed_cache.get_or_create(filters, num, loader)
 
 
-# ---------------------------------------------------------------------------
-# Feed
-# Edit this later such that the selection is all that does not have media that even if annotated it should let all but media posts that are not annotated
-# ---------------------------------------------------------------------------
-
-@router.post("/get_updates")
-async def get_updates(
-    request: RequestUpdates,
-    user: dict = Depends(require_jwe_auth),
+@router.get("/get_updates/category/{category}/{num}")
+async def get_category_updates(
+    response: Response,
+    category: str,
+    num: int,
     db: AsyncSession = Depends(get_db),
-):
-    before = request.before or 0  # seq cursor: only rows below this seq
-    limit = request.limit or 20
-    now = int(time.time())
+) -> dict[str, list[dict] | int]:
+    try:
+        parsed_category = Categories(category)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unknown update category",
+        ) from None
+    return await _cached_feed_response(
+        response, db, num, FeedFilters(category=parsed_category.value)
+    )
 
-    # EXISTS, not JOIN: a post matching several of the user's categories must
-    # appear once, not once per matching tag.
-    query = select(Update).where(_live(now))
-    if request.category:
-        query = query.where(
-            Update.update_id.in_(
-                select(UpdateCategory.update_id).where(
-                    UpdateCategory.category == request.category.value
-                )
-            )
-        )
-    elif request.categories:
-        query = query.where(
-            Update.update_id.in_(
-                select(UpdateCategory.update_id).where(
-                    UpdateCategory.category.in_([c.value for c in request.categories])
-                )
-            )
-        )
-    elif request.hashtags:
-        query = query.where(Update.hashtag.in_(request.hashtags))
-    elif request.user_ids:
-        query = query.where(Update.user_id.in_(request.user_ids))
 
-    # Newest first. The cursor is on seq, so pages stay stable while new
-    # posts land between requests (an offset would skip or duplicate).
-    if before:
-        query = query.where(Update.seq < before)
-    query = query.order_by(Update.seq.desc()).limit(limit)
-    result = await db.execute(query)
-    rows = list(result.scalars())
-    grouped = await _categories_for(db, [row.update_id for row in rows])
-    return [_feed_doc(row, grouped.get(row.update_id, [])) for row in rows]
+@router.get("/get_updates/hashtags/{hashtags}/{num}")
+async def get_hashtag_updates(
+    response: Response,
+    hashtags: Annotated[str, PathParam(max_length=20)],
+    num: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, list[dict] | int]:
+    return await _cached_feed_response(
+        response, db, num, FeedFilters(hashtags=(hashtags,))
+    )
+
+
+@router.get("/get_updates/user/{user_id}/{num}")
+async def get_user_updates(
+    response: Response,
+    user_id: Annotated[str, PathParam(min_length=32, max_length=36)],
+    num: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, list[dict] | int]:
+    return await _cached_feed_response(
+        response, db, num, FeedFilters(user_ids=(user_id,))
+    )
+
+
+@router.get("/get_updates/{num}")
+async def get_updates(
+    response: Response,
+    num: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, list[dict] | int]:
+    return await _cached_feed_response(response, db, num, FeedFilters())
 
 
 # ---------------------------------------------------------------------------
@@ -488,20 +428,19 @@ async def comment_to_post(
     """Add a top-level comment. Extends the post's expiration."""
     now = int(time.time())
     await _bump_update(db, comment.update_id, now)
-
-    row = CommentRow(
-        comment_id=str(uuid4()),
-        update_id=comment.update_id,
-        media=comment.media,
-        reply_to=None,
-        at_user=comment.at_user,
-        user_id=user.get("sub"),
-        nickname=comment.nickname,
-        avatar=comment.avatar or "",
-        text=comment.text,
-    )
-    db.add(row)
     await db.commit()
+    row = {
+        "comment_id": str(uuid4()),
+        "update_id": comment.update_id,
+        "media": comment.media,
+        "reply_to": None,
+        "at_user": comment.at_user,
+        "user_id": user["sub"],
+        "nickname": comment.nickname,
+        "avatar": comment.avatar or "",
+        "text": comment.text,
+    }
+    await update_feed_cache.append_comment(row)
     return _comment_response(row)
 
 
@@ -515,52 +454,83 @@ async def comment_to_comment(
     if not comment.reply_to:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="reply_to is required")
 
-    parent = await db.execute(
-        select(CommentRow.comment_id).where(
-            CommentRow.comment_id == comment.reply_to,
-            CommentRow.update_id == comment.update_id,
-        )
-    )
-    if parent.first() is None:
+    comments = await update_feed_cache.get_comments(comment.update_id)
+    if not any(row.get("comment_id") == comment.reply_to for row in comments):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Parent comment not found or expired"
         )
 
     await _bump_update(db, comment.update_id, int(time.time()))
-
-    row = CommentRow(
-        comment_id=str(uuid4()),
-        update_id=comment.update_id,
-        reply_to=comment.reply_to,
-        media=comment.media,
-        avatar=comment.avatar or "",
-        at_user=comment.at_user,
-        user_id=user.get("sub"),
-        nickname=comment.nickname,
-        text=comment.text,
-    )
-    db.add(row)
     await db.commit()
+    row = {
+        "comment_id": str(uuid4()),
+        "update_id": comment.update_id,
+        "reply_to": comment.reply_to,
+        "media": comment.media,
+        "avatar": comment.avatar or "",
+        "at_user": comment.at_user,
+        "user_id": user["sub"],
+        "nickname": comment.nickname,
+        "text": comment.text,
+    }
+    await update_feed_cache.append_comment(row)
     return _comment_response(row)
 
 
-@router.post("/check_comments", response_model=AllComments)
+@router.get("/check_comments/{update_id}", response_model=AllComments)
 async def check_comments(
+    response: Response,
     update_id: str,
+):
+    """Return comments from LMDB; shared CDN caches the response for 120 seconds."""
+    response.headers["Cache-Control"] = (
+        "public, max-age=0, s-maxage=120, must-revalidate"
+    )
+    rows = await update_feed_cache.get_comments(update_id)
+    return AllComments(
+        update_id=update_id,
+        comments=[_comment_response(row) for row in rows],
+    )
+
+
+@router.post("/delete_comment")
+async def delete_comment(
+    payload: DeleteComment,
     user: dict = Depends(require_jwe_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    """All comments and replies on an update, oldest first."""
-    result = await db.execute(
-        select(CommentRow)
-        .join(Update, Update.update_id == CommentRow.update_id)
-        .where(CommentRow.update_id == update_id, _live(int(time.time())))
-        .order_by(CommentRow.seq)
+    """Delete a comment only when the caller authored that comment."""
+    exists = await db.execute(
+        select(Update.seq).where(
+            Update.update_id == payload.update_id,
+            _live(int(time.time())),
+        )
     )
-    return AllComments(
-        update_id=update_id,
-        comments=[_comment_response(row) for row in result.scalars()],
-    )
+    if exists.first() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Update not found or expired",
+        )
+
+    try:
+        deleted = await update_feed_cache.delete_comment(
+            payload.update_id, payload.comment_id, user["sub"]
+        )
+    except PermissionError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not the author of this comment",
+        ) from None
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Comment not found",
+        )
+    return {
+        "update_id": payload.update_id,
+        "comment_id": payload.comment_id,
+        "deleted": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -679,10 +649,9 @@ async def report_post(
     return {"update_id": Post.update_id, "reported": True}
 
 
-@router.post("/get_update")
+@router.get("/get_update/{update_id}")
 async def get_update(
-    request: RequestUpdate,
-    user: dict = Depends(require_jwe_auth),
+    update_id: str,
     db: AsyncSession = Depends(get_db),
 ):
     """Fetch a single live update by id.
@@ -693,7 +662,7 @@ async def get_update(
     """
     now = int(time.time())
     result = await db.execute(
-        select(Update).where(Update.update_id == request.update_id, _live(now))
+        select(Update).where(Update.update_id == update_id, _live(now))
     )
     row = result.scalar_one_or_none()
     if row is None:
@@ -703,4 +672,3 @@ async def get_update(
         )
     grouped = await _categories_for(db, [row.update_id])
     return _feed_doc(row, grouped.get(row.update_id, []))
-

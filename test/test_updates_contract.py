@@ -10,9 +10,9 @@ from app.models.updates import (
     AllComments,
     Comment,
     CommentResponse,
+    DeleteComment,
     MarkUpdateRead,
     RequestUpdate,
-    RequestUpdates,
     UpdateProgress,
     UpdatesResponse,
     updatesModel,
@@ -69,12 +69,6 @@ class TestClientContract(unittest.TestCase):
         model = updatesModel.model_validate(body)
         self.assertEqual(model.media, False)
         self.assertEqual([c.value for c in model.categories], body["categories"])
-
-    def test_get_updates_body_is_accepted(self):
-        body = {"before": 0, "limit": 20, "categories": ["politics"]}
-        model = RequestUpdates.model_validate(body)
-        self.assertEqual(model.before, 0)
-        self.assertEqual(model.limit, 20)
 
     def test_get_update_body_is_accepted(self):
         model = RequestUpdate.model_validate({"update_id": UPDATE_ID})
@@ -134,6 +128,12 @@ class TestClientContract(unittest.TestCase):
         AllComments.model_validate(
             {"update_id": UPDATE_ID, "comments": [comment_document()]}
         )
+
+    def test_delete_comment_body_is_accepted(self):
+        model = DeleteComment.model_validate(
+            {"update_id": UPDATE_ID, "comment_id": "comment-1"}
+        )
+        self.assertEqual(model.update_id, UPDATE_ID)
 
     def test_update_progress_response_is_accepted(self):
         UpdateProgress.model_validate(

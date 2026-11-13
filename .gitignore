@@ -72,6 +72,8 @@ dump.rdb
 *.tmp
 *.temp
 .cache/
+data/update_cache/*
+!data/update_cache/.gitkeep
 
 
 # OS

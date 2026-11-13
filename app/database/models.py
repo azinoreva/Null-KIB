@@ -3,8 +3,8 @@ Portable schema: no dialect imports, integer epoch timestamps, String(36) ids.
 Tables are created at startup by init_db's create_all.
 
 Expiry model: only `updates` and `message_bodies` carry `expires_at`. Their
-children (comments, update_views, update_categories, inbox) are removed by
-ON DELETE CASCADE, so the sweeper needs two DELETE statements in total.
+SQL children (update_views, update_categories, inbox) are removed by
+ON DELETE CASCADE. Update comments are stored in LMDB and removed by the sweeper.
 """
 from sqlalchemy import (
     JSON,
@@ -137,25 +137,6 @@ class UpdateCategory(Base):
     category: Mapped[str] = mapped_column(String(32), primary_key=True)
 
     __table_args__ = (Index("ix_updcats_cat", "category"),)
-
-
-class Comment(Base):
-    __tablename__ = "comments"
-
-    seq: Mapped[int] = mapped_column(BigPK, primary_key=True, autoincrement=True)
-    comment_id: Mapped[str] = mapped_column(String(36), unique=True)
-    update_id: Mapped[str] = mapped_column(
-        ForeignKey("updates.update_id", ondelete="CASCADE"), index=True
-    )
-    reply_to: Mapped[str | None] = mapped_column(String(36), nullable=True)
-    at_user: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    user_id: Mapped[str] = mapped_column(String(36))
-    media: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
-    nickname: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    avatar: Mapped[str] = mapped_column(
-        String(5000), default="", server_default=""
-    )
-    text: Mapped[str] = mapped_column(Text)
 
 
 class UpdateView(Base):
