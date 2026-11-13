@@ -16,7 +16,7 @@ from fastapi import (
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
-from sqlalchemy import delete, insert, select
+from sqlalchemy import case, delete, insert, select
 from sqlalchemy import update as sql_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -636,7 +636,9 @@ async def mark_update_read(
         await db.rollback()
         first_view = False
 
-    # Atomic increments in a single UPDATE, never read-modify-write.
+    # Atomic increments in a single UPDATE, never read-modify-write. An
+    # unfollow decrements follows, clamped at 0. If a request carries both
+    # follow and unfollow, the decrement wins (last write below).
     values = {}
     if first_view:
         values["views"] = Update.views + 1
@@ -644,6 +646,10 @@ async def mark_update_read(
         values["likes"] = Update.likes + 1
     if mark.follow:
         values["follows"] = Update.follows + 1
+    if mark.unfollow:
+        values["follows"] = case(
+            (Update.follows > 0, Update.follows - 1), else_=0
+        )
     if mark.dislike:
         values["dislikes"] = Update.dislikes + 1
 
