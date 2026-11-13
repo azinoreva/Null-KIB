@@ -34,7 +34,7 @@ def _add_missing_avatar_columns(connection) -> None:
             connection.execute(
                 text(
                     f"ALTER TABLE {table} "
-                    "ADD COLUMN avatar VARCHAR(5000) NOT NULL DEFAULT ''"
+                    "ADD COLUMN avatar VARCHAR(100) NOT NULL DEFAULT ''"
                 )
             )
 

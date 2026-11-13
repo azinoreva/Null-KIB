@@ -97,7 +97,7 @@ class Update(Base):
     user_id: Mapped[str] = mapped_column(String(36))  # JWT sub, set at insert
     nickname: Mapped[str] = mapped_column(String(15))
     avatar: Mapped[str] = mapped_column(
-        String(5000), default="", server_default=""
+        String(100), default="", server_default=""
     )
     text: Mapped[str] = mapped_column(Text)
     media: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")

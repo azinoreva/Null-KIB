@@ -219,7 +219,7 @@ class DeleteUpdate(BaseModel):
 
 class updatesModel(BaseModel):
     nickname: str = Field(..., max_length=15, description="The name of the poster")
-    avatar: Optional[str] = Field(None, max_length=5000, description="Avatar spec or URL for the poster")
+    avatar: Optional[str] = Field(None, max_length=100, description="Avatar spec or URL for the poster")
     media: bool = Field(..., description="Whether the update contains media")
     text: str = Field(..., max_length=10000, description="Not encrypted")
     categories: List[Categories] = Field(..., description="The categories of the update")
@@ -272,7 +272,7 @@ class Comment(BaseModel):
     )
     media: bool = False
     nickname: Optional[str] = Field(None, description="The name of the poster", max_length=40) 
-    avatar: Optional[str] = Field(None, max_length=5000, description="Avatar spec or URL for the poster")
+    avatar: Optional[str] = Field(None, max_length=100, description="Avatar spec or URL for the poster")
     text: str = Field(..., description="Not encrypted text")  
 
 
