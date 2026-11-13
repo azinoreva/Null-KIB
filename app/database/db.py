@@ -40,7 +40,7 @@ def _add_missing_avatar_columns(connection) -> None:
 
 
 async def init_db() -> None:
-    """Create SQL tables and move legacy comments into LMDB."""
+    """Create SQL tables and copy legacy comments into LMDB."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_add_missing_avatar_columns)
@@ -64,7 +64,6 @@ async def init_db() -> None:
             if batch:
                 await update_feed_cache.import_legacy_comments(batch)
             await result.close()
-            await conn.execute(text("DROP TABLE comments"))
 
 
 async def check_db() -> None:
