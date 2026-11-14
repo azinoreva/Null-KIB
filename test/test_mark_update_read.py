@@ -2,15 +2,21 @@
 
 The route function is called directly against an in-memory SQLite database,
 so the counter arithmetic (view-once guard, follow/unfollow decrement) is
-exercised without Postgres or Redis.
+exercised without Postgres or Redis. The DATABASE_URL default below only
+satisfies the app's import-time scheme check; the test never opens it.
 """
 import asyncio
+import os
 import time
 import unittest
 from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+os.environ.setdefault(
+    "DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test"
+)
 
 from app.database.db import Base
 from app.database.models import Update, UpdateView
@@ -19,8 +25,15 @@ from app.routes.updates import mark_update_read
 
 
 class MarkUpdateReadTests(unittest.TestCase):
+    def setUp(self):
+        self._seq = 5000
+
     def _make_update(self, follows: int = 0) -> Update:
+        self._seq += 1
         return Update(
+            # SQLite does not alias a BigInteger PK to its rowid, so the
+            # sequence is seeded explicitly (Postgres generates it).
+            seq=self._seq,
             update_id=str(uuid4()),
             user_id="author-1",
             nickname="Ada",

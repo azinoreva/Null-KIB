@@ -660,16 +660,19 @@ sequenceDiagram
 ```json
 {
   "nickname": "≤15 chars",
+  "avatar": "optional, ≤5000 chars — avatar spec or URL for the poster",
   "text": "≤10,000 chars",
-  "category": "<one of the Categories enum>",
-  "hashtag": "≤100 chars",
-  "media": { "media_url": "≤400", "media_type": "≤10", "media_description": "≤300" }
+  "categories": ["<one of the Categories enum>", "…"],
+  "hashtag": "optional, ≤300 chars, comma-separated",
+  "media": true
 }
 ```
 
-The author is taken from the token and stored server-side. The response includes `update_id`,
-`annotated: false`, and `expires` — **the lifetime in seconds**, not an absolute timestamp. If the
-annotator-queue write fails, the row is deleted so no post is stranded.
+`media` is only the flag; the media itself is uploaded through the separate media
+endpoints. The author is taken from the token and stored server-side. The response
+includes `update_id`, `annotated: false`, and `expires` — **the lifetime in
+seconds**, not an absolute timestamp. If the annotator-queue write fails, the row
+is deleted so no post is stranded.
 
 ### 10.2 The feed — GET `/api/get_updates/...`
 
@@ -706,7 +709,7 @@ Updates refresh only matching cached filters in their sequence bucket. Cache ent
 reloaded when their earliest update expires. Responses allow shared CDN caching for 120 seconds;
 each full URL is a distinct CDN cache key.
 
-`POST /api/get_update` with `{ "update_id": "…" }` returns one document in the same shape — used by
+`GET /api/get_update/{update_id}` returns one document in the same shape — used by
 the client to resolve a reposted post that isn't in its local cache. Missing or expired posts are a
 404.
 
@@ -741,10 +744,12 @@ longer exists. Deletion is rate-limited like posting (§14.2).
 | `POST /api/delete_comment` | Body: `{update_id, comment_id}`. Only the comment's author may delete it. |
 | `GET /api/notifications` | Atomically returns and clears the authenticated user's Redis notification list. |
 
-Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "text" }`. `at_user`, when present,
-is the mentioned user's 32–36 character user ID. It creates a notification for that user on both
-top-level comments and replies. Only top-level comments notify the post owner. Responses include
-`comment_id`, `user_id`, `reply_to` and `at_user`, so replies keep their parent.
+Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "avatar"?, "media", "text" }`.
+`media` is only the flag. `avatar`, when present, is the sender's avatar spec or URL
+(≤5000 chars). `at_user`, when present, is the mentioned user's 32–36 character user
+ID. It creates a notification for that user on both top-level comments and replies. Only top-level
+comments notify the post owner. Responses include `comment_id`, `user_id`, `reply_to` and
+`at_user`, so replies keep their parent.
 Notifications are queued in Redis lists keyed by recipient user ID and remain there until fetched.
 `GET /api/notifications` requires authentication and atomically reads and deletes the caller's
 list, returning `{"notifications": [...]}`. Each item includes its `update_id`, `comment_id`,
@@ -755,8 +760,8 @@ dropped. Deleting an update (including expiration cleanup) also removes its LMDB
 
 ### 10.5 Progress and interaction
 
-- `POST /api/check_update_progress?update_id=…` → `{views, likes, follows, dislikes}`. **404 until the post is annotated.**
-- `POST /api/mark_update_read` with `{update_id, like?, follow?, dislike?, unfollow?}`. A view counts **once per user per update** (the composite primary key on `update_views` is the guard); counters change with atomic `col = col + 1` updates. `unfollow` is accepted but has no effect. Likes, follows and dislikes are **not** deduplicated.
+- `POST /api/check_update_progress?update_id=…` → `{views, likes, follows, dislikes}`. Missing or expired posts are a 404.
+- `POST /api/mark_update_read` with `{update_id, like?, follow?, dislike?, unfollow?}`. A view counts **once per user per update** (the composite primary key on `update_views` is the guard); counters change with atomic `col = col + 1` updates. `unfollow` decrements `follows` by one, clamped at 0. Likes, follows, dislikes and unfollows are **not** deduplicated: every call moves its counter, so the caller tracks its own follow state.
 
 ### 10.6 Annotator routes
 

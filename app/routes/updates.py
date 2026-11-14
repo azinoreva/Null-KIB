@@ -614,7 +614,8 @@ async def mark_update_read(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Record a view (once per user per update) and optionally like/follow/dislike.
+    Record a view (once per user per update) and optionally like, follow,
+    dislike, or unfollow the poster.
     """
     user_id = user.get("sub")
 
