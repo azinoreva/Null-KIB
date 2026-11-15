@@ -8,6 +8,7 @@ from jwcrypto import jwk, jwe
 from jwcrypto.common import base64url_encode
 from .config import settings
 from . import _redis
+from .bans import is_banned
 import traceback
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -186,6 +187,8 @@ async def verify_access_token(token: str) -> dict[str, Any]:
     if not payload.get("sub") or not payload.get("jti"):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
     await _ensure_session_not_blocked(payload)
+    if await is_banned(payload["sub"]):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account banned")
     return payload
 
 
@@ -217,6 +220,8 @@ async def verify_user_or_admin_token(token: str) -> dict[str, Any]:
         if not payload.get("jti"):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
         await _ensure_session_not_blocked(payload)
+        if await is_banned(payload["sub"]):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account banned")
     return payload
 
 
