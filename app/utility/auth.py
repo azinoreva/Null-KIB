@@ -179,23 +179,6 @@ def create_access_token(
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def create_annotator_token(
-    annotator_id: str,
-    expires_minutes: int | None = None,
-    jti: str | None = None,
-) -> str:
-    exp_minutes = expires_minutes if expires_minutes is not None else settings.jwe_exp_minutes
-    secret = _get_jws_secret()
-    payload: dict[str, Any] = {
-        "sub": annotator_id,
-        "jti": jti or str(uuid4()),
-        "iat": int(time.time()),
-        "exp": int(time.time()) + (exp_minutes * 60),
-        "type": "annotator",
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
-
-
 async def verify_access_token(token: str) -> dict[str, Any]:
     payload = await _decode_jws(token)
     if payload.get("type") != "access":
@@ -290,25 +273,6 @@ async def require_admin_auth(
     return payload
 
 
-async def require_annotator_auth(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
-) -> dict[str, Any]:
-    if not credentials or not credentials.credentials:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
-    token = credentials.credentials.strip()
-    if not token:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
-
-    payload = await _decode_jws(token)
-    if payload.get("type") != "annotator":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Wrong token type")
-    if not payload.get("sub") or not payload.get("jti"):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token subject missing")
-
-    await _ensure_session_not_blocked(payload)
-    request.state.user_id = payload.get("sub")
-    return payload
 
 
 # ---------------------------------------------------------------------------

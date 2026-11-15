@@ -25,15 +25,12 @@ from app.database.db import SessionLocal, get_db
 from app.database.models import ReportPost as ReportPostRow
 from app.database.models import Update, UpdateCategory, UpdateView
 from app.models.updates import (
-    AcknowledgeUpdate,
     AllComments,
     Categories,
     Comment,
     CommentResponse,
     DeleteComment,
     MarkUpdateRead,
-    RequestUpdate,
-    SentAnnotations,
     DeleteUpdate,
     UpdateProgress,
     UpdatesResponse,
@@ -42,7 +39,6 @@ from app.models.updates import (
 )
 from app.utility._redis import get_redis_client
 from app.utility.auth import (
-    require_annotator_auth,
     require_jwe_auth,
     require_user_or_admin_auth,
 )
@@ -61,8 +57,6 @@ router = APIRouter(prefix="", tags=["messages"])
 expiration = int(os.getenv("UPDATE_EXPIRATION", str(60 * 60 * 24 * 7)))
 
 # Only the annotator queue is still in Redis.
-ANNOTATOR_STREAM_KEY = "updates:annotator"
-ANNOTATOR_GROUP = "annotators"
 NOTIFICATIONS_KEY_PREFIX = "notifications:"
 NOTIFICATIONS_READ_SCRIPT = """
 local notifications = redis.call('LRANGE', KEYS[1], 0, -1)
@@ -232,14 +226,6 @@ async def _create_update(
         db.add(UpdateCategory(update_id=update_id, category=category.value))
     await db.commit()
 
-    if annotations:
-        try:
-            await redis.xadd(ANNOTATOR_STREAM_KEY, {"update_id": update_id})
-        except Exception:
-            # Never leave a post that no annotator will ever see.
-            await db.execute(delete(Update).where(Update.update_id == update_id))
-            await db.commit()
-            raise
 
     await _refresh_feed_cache(
         db, [await _feed_record_state(db, row, [c.value for c in updates.categories])]

@@ -58,8 +58,6 @@ rules = {
     "/api/auth/server-entry":                            "300-1_3000-5_10000-30",
     # Plaintext `==` against env credentials, with no lockout of its own.
     "/api/admin/admin_login":                               "5-1_10-5_20-15",
-    "/api/annotator_login":                                 "5-1_10-5_20-15",
-    "/api/annotator_refresh":                               "10-1_30-5_50-15",
 
     # ── Device credentials ────────────────────────────────────────────
     # Unauthenticated by design: the signed credential is the credential. Each
@@ -105,10 +103,6 @@ rules = {
     # Long-lived SSE. The limit here is really a connection-flood guard, so it
     # counts stream opens rather than message volume.
     "/api/updates/subscribe":                               "10-1_30-5",
-    # Annotator-authenticated, high volume by nature.
-    "/api/annotation":                                      "60-1_300-5",
-    "/api/updates/ack":                                     "30-1_100-5",
-
     # ── Contacts and key exchange: per-user keyed ────────────────────
     # The `check_*` pair is polled; the rest are one-shot card drops.
     "/api/connections/send_contact":                        "20-1_60-5",
