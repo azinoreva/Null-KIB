@@ -217,11 +217,10 @@ async def reported_updates(
 async def admin_write_update(
     updates: updatesModel,
     admin: dict = Depends(require_admin_auth),
-    redis: Redis = Depends(get_redis_client),
     db: AsyncSession = Depends(get_db),
 ):
     """Post an update as the server."""
-    update_id = await _create_update(db, redis, _ADMIN_POSTER_ID, updates)
+    update_id = await _create_update(db, _ADMIN_POSTER_ID, updates)
     return UpdatesResponse(
         update_id=update_id,
         user_id=_ADMIN_POSTER_ID,

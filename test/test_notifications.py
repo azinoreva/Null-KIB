@@ -41,8 +41,7 @@ class FakeDB:
 
 
 class TestNotifications(unittest.IsolatedAsyncioTestCase):
-    async def test_create_update_json_encodes_legacy_task_queue_item(self):
-        redis = FakeRedis()
+    async def test_create_update_does_not_use_redis_task_queue(self):
         updates_model = updates.updatesModel.model_validate(
             {
                 "nickname": "Poster",
@@ -55,22 +54,55 @@ class TestNotifications(unittest.IsolatedAsyncioTestCase):
             patch.object(updates, "is_banned", new=AsyncMock(return_value=False)),
             patch.object(
                 updates, "_create_update", new=AsyncMock(return_value="update-1")
-            ),
+            ) as create_update,
         ):
             result = await updates.write_user_updates(
                 updates_model,
                 {"sub": POST_OWNER},
-                redis,
                 FakeDB(),
             )
 
         self.assertEqual(result.update_id, "update-1")
-        self.assertEqual(len(redis.notifications), 1)
-        key, queued_task = redis.notifications[0]
-        self.assertEqual(key, "task_queue")
+        self.assertEqual(create_update.await_args.args[1:], (POST_OWNER, updates_model))
+
+    async def test_create_update_notifies_postgres_with_update_id(self):
+        class RecordingDB(FakeDB):
+            def __init__(self):
+                self.statements = []
+
+            def add(self, row):
+                pass
+
+            async def execute(self, statement, params):
+                self.statements.append((str(statement), params))
+
+        db = RecordingDB()
+        updates_model = updates.updatesModel.model_validate(
+            {
+                "nickname": "Poster",
+                "media": False,
+                "text": "A post",
+                "categories": ["news"],
+            }
+        )
+        with (
+            patch.object(updates, "_refresh_feed_cache", new=AsyncMock()),
+            patch.object(
+                updates, "_feed_record_state", new=AsyncMock(return_value=None)
+            ),
+            patch.object(updates, "uuid4", return_value="new-update-id"),
+        ):
+            update_id = await updates._create_update(db, POST_OWNER, updates_model)
+
+        self.assertEqual(update_id, "new-update-id")
         self.assertEqual(
-            json.loads(queued_task),
-            {"func": "annotate_this", "arg": "update-1"},
+            db.statements,
+            [
+                (
+                    "SELECT pg_notify('symbiote_update_created', :payload)",
+                    {"payload": "new-update-id"},
+                )
+            ],
         )
 
     async def test_top_level_comment_notifies_owner_and_mention(self):

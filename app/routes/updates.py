@@ -16,7 +16,7 @@ from fastapi import (
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
-from sqlalchemy import case, delete, insert, select
+from sqlalchemy import case, delete, insert, select, text
 from sqlalchemy import update as sql_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -202,9 +202,9 @@ async def _refresh_feed_cache(
 # ---------------------------------------------------------------------------
 
 async def _create_update(
-    db: AsyncSession, redis: Redis, user_id: str, updates: updatesModel
+    db: AsyncSession, user_id: str, updates: updatesModel
 ) -> str:
-    """Insert the update row (plus its categories) and queue annotation.
+    """Insert the update row and notify listeners that it was created.
 
     Shared by the user and admin posting endpoints. Returns the new update_id.
     """
@@ -224,9 +224,12 @@ async def _create_update(
     db.add(row)
     for category in updates.categories:
         db.add(UpdateCategory(update_id=update_id, category=category.value))
+
+    await db.execute(
+        text("SELECT pg_notify('symbiote_update_created', :payload)"),
+        {"payload": update_id},
+    )
     await db.commit()
-
-
     await _refresh_feed_cache(
         db, [await _feed_record_state(db, row, [c.value for c in updates.categories])]
     )
@@ -237,7 +240,6 @@ async def _create_update(
 async def write_user_updates(
     updates: updatesModel,
     user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
     db: AsyncSession = Depends(get_db),
 ):
     """Write a user update for later annotation and retrieval."""
@@ -252,11 +254,7 @@ async def write_user_updates(
             detail="Account banned",
         )
 
-    update_id = await _create_update(db, redis, user_id, updates)
-    await redis.lpush(
-        "task_queue",
-        json.dumps({"func": "annotate_this", "arg": update_id}),
-    )
+    update_id = await _create_update(db, user_id, updates)
     return UpdatesResponse(
         update_id=update_id,
         user_id=user_id,
