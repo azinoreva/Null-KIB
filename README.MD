@@ -690,7 +690,7 @@ the response falls back to the oldest bucket with matching posts.
 
 These are separate paths so each filter remains one path parameter and is unambiguous to the
 router and CDN. Results are newest first and each item has the same document structure as the
-update feed, including `seq`, `user_id`, `categories`, `annotations`, and `safety`. Every route
+update feed, including `seq`, `user_id`, `categories`, and nested `annotations`. Every route
 returns an object with `updates` and `next_num`, for example:
 
 ```json
@@ -785,20 +785,16 @@ data: {"update_id","user_id","nickname","media","text","category","hashtag"}
 
 Unacknowledged events are replayed from the pending list when the annotator reconnects.
 
-**Annotation body** (`SentAnnotations`):
+**Annotation body**:
 
 ```json
 {
   "update_id": "…",
   "user_id": "ignored — the author was fixed at post time",
-  "category": "final category",
-  "annotations": [{ "category": "…", "score": 0.0 }],
-  "safety": {
-    "schema_version": "1.0",
-    "flags": [{ "name": "…", "intensity_percent": 0, "severity_percent": 0,
-                "subcategories": [{ "name": "…", "intensity_percent": 0 }] }],
-    "context": { "stance": "endorsed|quoted|condemned|educational|fictional|descriptive|unclear" }
-  }
+  "annotations": [{
+    "category": "…",
+    "safety": { "name": "…", "intensity_percent": 0, "context": "…" }
+  }]
 }
 ```
 

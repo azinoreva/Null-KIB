@@ -8,6 +8,7 @@ import unittest
 from app.models.updates import (
     AcknowledgeUpdate,
     AllComments,
+    Annotations,
     Comment,
     CommentResponse,
     DeleteComment,
@@ -17,6 +18,7 @@ from app.models.updates import (
     UpdatesResponse,
     updatesModel,
 )
+from app.database.models import Update
 
 UPDATE_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 
@@ -33,12 +35,14 @@ def feed_document():
         "categories": ["politics", "technology"],
         "hashtag": "news,tech",
         "annotated": True,
-        "annotations": [{"category": "politics", "score": 0.82}],
-        "safety": [
+        "annotations": [
             {
-                "name": "violence and threats",
-                "intensity_percent": 30,
-                "context": "descriptive",
+                "category": "politics",
+                "safety": {
+                    "name": "threats of violence",
+                    "intensity_percent": 30,
+                    "context": "descriptive",
+                },
             }
         ],
     }
@@ -129,7 +133,6 @@ class TestClientContract(unittest.TestCase):
             "media": False,
             "annotated": False,
             "annotations": None,
-            "safety": None,
         }
         model = UpdatesResponse.model_validate(body)
         self.assertEqual(model.expires, 604800)
@@ -173,16 +176,18 @@ class TestClientContract(unittest.TestCase):
             "hashtag",
             "annotated",
             "annotations",
-            "safety",
         ):
             self.assertIn(field, document)
 
         for annotation in document["annotations"]:
-            self.assertEqual(set(annotation), {"category", "score"})
-        for flag in document["safety"]:
+            self.assertEqual(set(annotation), {"category", "safety"})
+            Annotations.model_validate(annotation)
+            flag = annotation["safety"]
             self.assertEqual(
                 set(flag), {"name", "intensity_percent", "context"}
             )
+        self.assertNotIn("safety", document)
+        self.assertNotIn("safety", Update.__table__.columns)
 
 
 if __name__ == "__main__":

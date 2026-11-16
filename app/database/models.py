@@ -104,7 +104,6 @@ class Update(Base):
     hashtag: Mapped[str | None] = mapped_column(String(300), nullable=True)
     annotated: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     annotations: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
-    safety: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
     # Progress counters (#28). Mutate with `col = col + 1`, never read-modify-write.
     views: Mapped[int] = mapped_column(Integer, default=0, server_default="0")

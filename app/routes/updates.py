@@ -88,7 +88,6 @@ def _feed_doc(row: Update, categories: list[str]) -> dict:
         "hashtag": row.hashtag,
         "annotated": row.annotated,
         "annotations": row.annotations,
-        "safety": row.safety,
     }
 
 

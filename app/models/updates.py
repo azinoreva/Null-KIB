@@ -176,9 +176,7 @@ class FlagsEnum(str, Enum):
     ILLEGAL_HACKING = 'hacking/cracking instructions for wrongdoing'
 
 
-class Annotations(BaseModel):
-    category: Categories
-    score: float
+
     
 class ContentContext(str, Enum):
     ENDORSED = "endorsed"
@@ -194,16 +192,13 @@ class Flag(BaseModel):
     intensity_percent: int = Field(ge=0, le=100)
     context: ContentContext
 
+
+class Annotations(BaseModel):
+    category: Categories
+    safety: Flag
+
 class RequestUpdate(BaseModel):
     update_id: str = Field(..., max_length=40, description="The id of the update to fetch")
-
-
-class SentAnnotations(BaseModel):
-    update_id: str
-    user_id:str
-    annotations: List[Annotations] 
-    safety: List[Flag]
-
 
 class AcknowledgeUpdate(BaseModel):
     update_id: str = Field(..., max_length=40)
@@ -248,7 +243,6 @@ class UpdatesResponse(BaseModel):
     expires: int
     media: bool = False
     annotations: Optional[List[Annotations]] = None
-    safety: Optional[List[Flag]] = None
     annotated: bool = False
 
 

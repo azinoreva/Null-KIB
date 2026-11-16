@@ -60,7 +60,7 @@ Non-goals: server-side message search, server-side key custody, clustering seman
 | **Null Service** (coordinator) | Issues passports; mints single-use link tokens; lists servers | Identity, peer introduction |
 | **KIB server** | This document's subject | Delivery, storage of ciphertext, moderation of public posts |
 | **Client** | Mobile/desktop app holding user keys | Encryption, key exchange, ratchet state |
-| **Annotator** | Automated account that labels public posts | Content categories and safety flags |
+| **Annotator** | Automated account that labels public posts | Category labels with nested safety flags |
 | **Admin** | Operator of one KIB server | Bans, invite pins, server-owner posts |
 | **Peer** | Another KIB server | Only what its link handshake proved |
 
@@ -475,7 +475,7 @@ Updates are public, plaintext posts. They are **not** messages and are never enc
 Response **200**:
 
 ```json
-{ "update_id": "…", "user_id": "…", "nickname": "…", "avatar": "", "text": "…", "expires": 604800, "media": false, "annotations": null, "safety": null, "annotated": false }
+{ "update_id": "…", "user_id": "…", "nickname": "…", "avatar": "", "text": "…", "expires": 604800, "media": false, "annotations": null, "annotated": false }
 ```
 
 ### 9.2 The feed (public, unauthenticated GET)
@@ -501,8 +501,8 @@ Response:
 ```json
 { "updates": [ { "update_id": "…", "seq": 5501, "nickname": "…", "avatar": "…", "user_id": "…",
                  "media": false, "text": "…", "categories": ["news"], "hashtag": "…",
-                 "annotated": true, "annotations": [{"category":"news","score":0.9}],
-                 "safety": [{"name":"…","intensity_percent":10,"context":"descriptive"}] } ],
+                 "annotated": true, "annotations": [{"category":"news",
+                 "safety":{"name":"…","intensity_percent":10,"context":"descriptive"}}] } ],
   "next_num": 5600 }
 ```
 
@@ -590,20 +590,22 @@ data: {"update_id","user_id","nickname","media","text","categories","hashtag"}
 : keepalive         (every 15 s when idle)
 ```
 
-Annotation body (`SentAnnotations`):
+Annotation body:
 
 ```json
 {
   "update_id": "…",
   "user_id": "<ignored: the author was fixed at post time>",
-  "annotations": [{ "category": "<Appendix B>", "score": 0.0 }],
-  "safety": [{ "name": "<Appendix C>", "intensity_percent": 0, "context": "<Appendix E>" }]
+  "annotations": [{
+    "category": "<Appendix B>",
+    "safety": { "name": "<Appendix C>", "intensity_percent": 0, "context": "<Appendix E>" }
+  }]
 }
 ```
 
-`intensity_percent` is an integer 0 to 100. `score` is a number.
+`intensity_percent` is an integer 0 to 100.
 
-Effects, atomically: set `annotated = true`, store `annotations` and `safety`, extend `expires_at` to `now + UPDATE_EXPIRATION`, replace the post's category rows with the distinct annotated categories, then refresh feed buckets for **both** the old and the new record state. Missing or expired post: **404** `Update not found or expired`. Success: `{"message": "Updated"}`.
+Effects, atomically: set `annotated = true`, store `annotations`, extend `expires_at` to `now + UPDATE_EXPIRATION`, replace the post's category rows with the distinct annotated categories, then refresh feed buckets for **both** the old and the new record state. Missing or expired post: **404** `Update not found or expired`. Success: `{"message": "Updated"}`.
 
 The pending set MUST survive a restart. See [§17](#17-open-decisions), D1.
 

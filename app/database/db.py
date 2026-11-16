@@ -39,11 +39,22 @@ def _add_missing_avatar_columns(connection) -> None:
             )
 
 
+def _drop_legacy_safety_column(connection) -> None:
+    """Remove the standalone safety column now that safety is nested in annotations."""
+    inspector = inspect(connection)
+    if not inspector.has_table("updates"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("updates")}
+    if "safety" in columns:
+        connection.execute(text("ALTER TABLE updates DROP COLUMN safety"))
+
+
 async def init_db() -> None:
     """Create SQL tables and copy legacy comments into LMDB."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_add_missing_avatar_columns)
+        await conn.run_sync(_drop_legacy_safety_column)
         has_legacy_comments = await conn.run_sync(
             lambda connection: inspect(connection).has_table("comments")
         )

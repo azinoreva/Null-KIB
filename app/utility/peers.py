@@ -276,7 +276,9 @@ async def open_link_socket(server_id: str, server_url: str, hello: str) -> _Peer
         ws = await ws_connect(
             url,
             open_timeout=settings.link_timeout_seconds,
-            **_ws_header_kwargs({"X-Federation-Sender": server_id}),
+            # The hint is this server's own id (the hello's `serverId`), not the
+            # peer's — the acceptor refuses a header that does not match it.
+            **_ws_header_kwargs({"X-Federation-Sender": settings.server_id}),
         )
         socket = _PeerSocket(server_id, ws)
         await socket.start_reader()
