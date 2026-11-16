@@ -6,6 +6,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import HTTPException
 from redis.asyncio import Redis
 
+from app.log import logger
 from app.models.messages import Message
 from app.routes.message import (
 	deliver_message,
@@ -87,27 +88,32 @@ async def message_websocket(websocket: WebSocket):
 	await asyncio.sleep(random.uniform(0, WEBSOCKET_ADMISSION_DELAY_SECONDS))
 	redis: Redis = get_redis_client()
 	if not await admit_connection(redis):
+		logger.warning("WebSocket rejected: connection rate limited")
 		await websocket.close(code=1013, reason="Connection rate limited")
 		return
 
 	token = websocket_token(websocket)
 	if not token:
+		logger.warning("WebSocket rejected: missing bearer token")
 		await websocket.close(code=1008, reason="Missing bearer token")
 		return
 
 	try:
 		user = await verify_access_token(token)
 	except HTTPException:
+		logger.warning("WebSocket rejected: invalid bearer token")
 		await websocket.close(code=1008, reason="Invalid bearer token")
 		return
 
 	await websocket.accept()
+	logger.info("WebSocket open path=/messages/ws user_id=%s", user["sub"])
 	user_id = user["sub"]
 
 	connection_id, acquire_result = await try_acquire_connection(redis, user_id)
 	if not connection_id:
 		# Only reachable when Redis state has drifted; normally the acquire
 		# script drops the oldest sockets to make room instead.
+		logger.warning("WebSocket rejected: maximum connections reached")
 		await websocket.close(code=1013, reason="Maximum connections reached")
 		return
 
@@ -132,6 +138,7 @@ async def message_websocket(websocket: WebSocket):
 		"""Frames the client sends: keepalives and outbound messages."""
 		while True:
 			raw = await websocket.receive_json()
+			logger.info("WebSocket message received")
 			# The lease is short, so every frame doubles as a keepalive.
 			await refresh_connection(redis, user_id, connection_id)
 			if isinstance(raw, dict) and raw.get("type") == "ping":
