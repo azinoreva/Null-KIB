@@ -58,5 +58,3 @@ null.db
 server_private_key.pem
 server_public_key.pem
 
-# Dependencies
-requirements.txt
