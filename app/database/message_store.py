@@ -1,135 +1,158 @@
 """
-All SQL for buffered messages (replaces Redis #10 + #11).
+All SQL for buffered messages: one row per recipient in `messages`.
 
-One MessageBody per message, one Inbox row per recipient. PostgreSQL supports
-the DELETE ... RETURNING operation used by the acknowledgement flow.
+A send is idempotent per (recipient, sender, messageId). A sender may hold at
+most MAX_PENDING_PER_PAIR undelivered (unacked, unexpired) messages per
+recipient -- 50 to A, 50 to B, 50 to C -- so one inbox can never be flooded,
+while a busy chat with many contacts is unaffected. Downloading is a pure
+read: rows stay until the recipient acks them by messageId, so an interrupted
+download never loses a batch. Unacked rows are reclaimed by the sweeper after
+their 7-day TTL.
 """
 import time
-from typing import Iterable, Iterator
-from uuid import uuid4
 
-from sqlalchemy import delete, exists, insert, select
+from fastapi import HTTPException, status
+from sqlalchemy import delete, func, insert, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models import Inbox, MessageBody
+from app.database.models import Message as MessageRow
+from app.models.messages import MessageEmit
+
+MAX_PENDING_PER_PAIR = 50
 
 
-CHUNK = 500
+async def _lock_pair_inbox(db: AsyncSession, recipient_id: str, sender_id: str) -> None:
+    """Serialise sends into one (recipient, sender) inbox.
 
-
-def _chunks(items: list, size: int = CHUNK) -> Iterator[list]:
-    for i in range(0, len(items), size):
-        yield items[i : i + size]
-
-
-async def _existing_recipients(
-    db: AsyncSession, message_id: str, recipient_ids: list[str]
-) -> set[str]:
-    found: set[str] = set()
-    for chunk in _chunks(recipient_ids):
-        rows = await db.execute(
-            select(Inbox.recipient_id).where(
-                Inbox.message_id == message_id, Inbox.recipient_id.in_(chunk)
-            )
-        )
-        found.update(r for (r,) in rows)
-    return found
+    A transaction-scoped Postgres advisory lock: two concurrent sends for the
+    same pair queue up, so each observes the other's insert when it counts.
+    Released when the surrounding transaction ends.
+    """
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:pair))"),
+        {"pair": f"messages:{recipient_id}:{sender_id}"},
+    )
 
 
 async def store_message(
     db: AsyncSession,
-    message_id: str,
-    payload: str,
-    recipient_ids: Iterable[str],
+    *,
+    recipient_id: str,
+    sender_id: str,
+    username: str,
+    avatar: str | None,
+    message_id: int,
+    message: str,
+    timestamp: int,
+    server_id: str,
     expires_at: int,
-) -> int:
+) -> bool:
+    """Persist one buffered message. Returns False on a resend duplicate.
+
+    Raises 429 when this sender already holds MAX_PENDING_PER_PAIR
+    undelivered messages for this recipient. The pair's pending rows are
+    serialised with a transaction-scoped advisory lock so two concurrent
+    sends cannot both observe a just-below-cap count and overshoot it.
     """
-    Persist one body and an inbox row for each recipient, in one transaction.
-
-    Idempotent per (recipient, message_id): a recipient who already holds this
-    message is skipped, which matches the old Redis SET overwrite being
-    harmless. Returns how many new inbox rows were written.
-    """
-    unique = list(dict.fromkeys(recipient_ids))
-    if not unique:
-        return 0
-
-    for attempt in (1, 2):
-        try:
-            existing = await _existing_recipients(db, message_id, unique)
-            fresh = [r for r in unique if r not in existing]
-            if not fresh:
-                return 0
-
-            body_id = str(uuid4())
-            await db.execute(
-                insert(MessageBody).values(
-                    body_id=body_id, payload=payload, expires_at=expires_at
-                )
-            )
-            for chunk in _chunks(fresh):
-                await db.execute(
-                    insert(Inbox),
-                    [
-                        {"recipient_id": r, "message_id": message_id, "body_id": body_id}
-                        for r in chunk
-                    ],
-                )
-            await db.commit()
-            return len(fresh)
-        except IntegrityError:
-            # A concurrent duplicate won the race between our check and insert.
-            # The retry's pre-check will see their rows and skip them.
-            await db.rollback()
-            if attempt == 2:
-                raise
-    return 0  # unreachable
-
-
-async def pending_payloads(db: AsyncSession, user_id: str) -> list[str]:
-    """Every unexpired payload held for this user, oldest arrival first."""
-    now = int(time.time())
-    rows = await db.execute(
-        select(MessageBody.payload)
-        .join(Inbox, Inbox.body_id == MessageBody.body_id)
-        .where(Inbox.recipient_id == user_id, MessageBody.expires_at > now)
-        .order_by(Inbox.seq)
+    # Idempotent resend first: a duplicate is a no-op even when the inbox
+    # from this sender is at the cap.
+    duplicate = await db.execute(
+        select(MessageRow.seq).where(
+            MessageRow.recipient_id == recipient_id,
+            MessageRow.sender_id == sender_id,
+            MessageRow.message_id == message_id,
+        )
     )
-    return [payload for (payload,) in rows]
+    if duplicate.first() is not None:
+        return False
 
-
-async def ack_messages(db: AsyncSession, user_id: str, message_ids: list[str]) -> int:
-    """
-    Remove this user's inbox rows, then any body nobody references any more.
-
-    Scoped by recipient_id, so one user can never ack another's messages.
-    Returns the number of inbox rows deleted.
-    """
-    ids = list(dict.fromkeys(message_ids))
-    if not ids:
-        return 0
-
-    deleted = 0
-    body_ids: set[str] = set()
-    for chunk in _chunks(ids):
-        result = await db.execute(
-            delete(Inbox)
-            .where(Inbox.recipient_id == user_id, Inbox.message_id.in_(chunk))
-            .returning(Inbox.body_id)
-        )
-        rows = result.all()
-        deleted += len(rows)
-        body_ids.update(body_id for (body_id,) in rows)
-
-    # Safe from races: inbox rows for a body are only ever created in the same
-    # transaction that creates the body, so a body cannot gain recipients later.
-    for chunk in _chunks(list(body_ids)):
+    await _lock_pair_inbox(db, recipient_id, sender_id)
+    pending = (
         await db.execute(
-            delete(MessageBody).where(
-                MessageBody.body_id.in_(chunk),
-                ~exists().where(Inbox.body_id == MessageBody.body_id),
+            select(func.count()).select_from(MessageRow).where(
+                MessageRow.recipient_id == recipient_id,
+                MessageRow.sender_id == sender_id,
+                MessageRow.expires_at > int(time.time()),
             )
         )
+    ).scalar_one()
+    if pending >= MAX_PENDING_PER_PAIR:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="The recipient's inbox from you is full; wait for them to download and ack",
+        )
+
+    try:
+        await db.execute(
+            insert(MessageRow).values(
+                recipient_id=recipient_id,
+                sender_id=sender_id,
+                username=username,
+                avatar=avatar,
+                message_id=message_id,
+                message=message,
+                timestamp=timestamp,
+                server_id=server_id,
+                expires_at=expires_at,
+            )
+        )
+        await db.commit()
+        return True
+    except IntegrityError:
+        # The unique (recipient, sender, messageId) triple already exists:
+        # the client re-sent a message we hold, so this call is a no-op.
+        await db.rollback()
+        return False
+
+
+async def fetch_messages(db: AsyncSession, user_id: str) -> list[MessageEmit]:
+    """Everything unexpired in this user's inbox, oldest first.
+
+    A pure read: nothing is deleted here, so a client that loses the response
+    can simply download again. Duplicate emission until ack is expected;
+    clients deduplicate by messageId.
+    """
+    now = int(time.time())
+    rows = (
+        await db.scalars(
+            select(MessageRow)
+            .where(
+                MessageRow.recipient_id == user_id,
+                MessageRow.expires_at > now,
+            )
+            .order_by(MessageRow.seq)
+        )
+    ).all()
+    return [
+        MessageEmit(
+            recipient_id=row.recipient_id,
+            username=row.username,
+            avatar=row.avatar,
+            sender_id=row.sender_id,
+            messageId=row.message_id,
+            message=row.message,
+            timestamp=row.timestamp,
+            serverId=row.server_id,
+        )
+        for row in rows
+    ]
+
+
+async def ack_messages(db: AsyncSession, user_id: str, message_ids: list[int]) -> int:
+    """Delete the caller's rows whose message_id is in the list.
+
+    Returns the number of rows removed. Unknown or already-acked ids simply
+    match nothing. Scoped by recipient: a user can never ack another user's
+    messages.
+    """
+    if not message_ids:
+        return 0
+    result = await db.execute(
+        delete(MessageRow).where(
+            MessageRow.recipient_id == user_id,
+            MessageRow.message_id.in_(message_ids),
+        )
+    )
     await db.commit()
-    return deleted
+    return result.rowcount or 0

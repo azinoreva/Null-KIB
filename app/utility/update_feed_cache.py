@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 BUCKET_SIZE = 100
 CACHE_KEY_PREFIX = b"feed:"
 DEFAULT_MAP_SIZE = 500 * 1024 * 1024
+# Fixed pool of per-bucket locks (lock striping). A lock-per-key dict would
+# grow without bound -- one entry for every filter x bucket combination ever
+# requested -- so keys hash onto a fixed pool instead. A bucket's readers and
+# writers still share one lock; unrelated buckets only share a lock when they
+# collide modulo the pool size, which just serialises them briefly.
+LOCK_POOL_SIZE = 128
 
 
 def round_bucket_upper(seq: int) -> int:
@@ -103,7 +109,9 @@ class UpdateFeedCache:
             raise ValueError("UPDATE_CACHE_MAP_SIZE must be a positive number")
         self._env: lmdb.Environment | None = None
         self._env_lock = threading.Lock()
-        self._locks: dict[bytes, asyncio.Lock] = {}
+        self._locks: list[asyncio.Lock] = [
+            asyncio.Lock() for _ in range(LOCK_POOL_SIZE)
+        ]
 
     def _environment(self) -> lmdb.Environment:
         if self._env is None:
@@ -311,11 +319,26 @@ class UpdateFeedCache:
                 self._delete_comments_for_updates_sync, update_ids
             )
 
+    def _list_comment_update_ids_sync(self) -> list[str]:
+        """Every update_id that has a comment list in LMDB."""
+        prefix = b"comments:"
+        ids: list[str] = []
+        env = self._environment()
+        with env.begin() as transaction:
+            cursor = transaction.cursor()
+            if not cursor.set_range(prefix):
+                return ids
+            for key, _ in cursor:
+                if not key.startswith(prefix):
+                    break
+                ids.append(key[len(prefix):].decode("utf-8", errors="replace"))
+        return ids
+
+    async def list_comment_update_ids(self) -> list[str]:
+        return await asyncio.to_thread(self._list_comment_update_ids_sync)
+
     def _lock_for(self, key: bytes) -> asyncio.Lock:
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = self._locks[key] = asyncio.Lock()
-        return lock
+        return self._locks[hash(key) % LOCK_POOL_SIZE]
 
     async def get_or_create(
         self, filters: FeedFilters, upper_seq: int, loader: FeedLoader

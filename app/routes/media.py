@@ -52,7 +52,7 @@ class MediaAuthorization(Base):
 
 
 class UploadRequest(BaseModel):
-    media_type: str = Field(pattern="^(image|video|audio|file)$")
+    media_type: str = Field(pattern="^(image|video|audio)$")
     declared_size: int = Field(gt=0)
     encrypted: bool = False
 
@@ -86,13 +86,11 @@ async def authorize_upload(
         "image": "MEDIA_IMAGE_MAX_BYTES",
         "video": "MEDIA_VIDEO_MAX_BYTES",
         "audio": "MEDIA_AUDIO_MAX_BYTES",
-        "file": "MEDIA_FILE_MAX_BYTES",
     }[body.media_type]
     default_maximum = {
         "image": 1_000_000,
         "video": 250_000_000,
         "audio": 50_000_000,
-        "file": 250_000_000,
     }[body.media_type]
     # Environment settings may lower these limits, but cannot raise the
     # product maximum enforced by the client.
@@ -109,7 +107,7 @@ async def authorize_upload(
     # Insert authorization before signing so issued capabilities are accounted for.
     object_id = str(uuid.uuid4())
     extension = "enc" if body.encrypted else {
-        "image": "webp", "video": "mp4", "audio": "mp3", "file": "bin"
+        "image": "webp", "video": "mp4", "audio": "mp3"
     }[body.media_type]
     key = f"{user_id}/{object_id}.{extension}"
     row = MediaAuthorization(
@@ -279,7 +277,13 @@ async def verify_pending_batch(db: AsyncSession, limit: int = BATCH_SIZE) -> int
                     current = await db.execute(select(MediaAuthorization).where(MediaAuthorization.object_id == row.object_id, MediaAuthorization.status == "pending").with_for_update())
                     missing = current.scalar_one_or_none()
                     if missing is not None:
+                        # Never uploaded: the object does not exist in storage,
+                        # so the declared size is returned to the user's daily
+                        # quota. declared_size keeps the original figure for
+                        # the record; recorded_size (what the quota sums) is
+                        # zeroed.
                         missing.status = "expired"
+                        missing.recorded_size = 0
                         await db.commit()
                 continue
             continue  # transient failures remain pending for a later batch
@@ -320,17 +324,6 @@ async def verify_pending_batch(db: AsyncSession, limit: int = BATCH_SIZE) -> int
     return len(rows)
 
 
-async def enforce_daily_quota(db: AsyncSession, user_id: str) -> bool:
-    """Sum current UTC-day recorded sizes; rejected/deleted objects still count."""
-    day_start = int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    result = await db.execute(
-        select(func.coalesce(func.sum(MediaAuthorization.recorded_size), 0)).where(
-            MediaAuthorization.user_id == user_id,
-            MediaAuthorization.created_at >= day_start,
-        )
-    )
-    return int(result.scalar_one()) < int(os.getenv("MEDIA_DAILY_QUOTA_BYTES", str(1024**3)))
-# The worker queries only outstanding database records in bounded batches.
 _worker_task = None
 
 
@@ -425,9 +418,32 @@ async def _advance_quota_counter(db: AsyncSession, user_id: str):
     state.issued_count += 1
     state.last_issued_at = now
     await db.flush()
-    if state.issued_count % 20 == 0:
-        start = int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        total = await db.scalar(select(func.coalesce(func.sum(MediaAuthorization.recorded_size), 0)).where(MediaAuthorization.server_id == settings.server_id, MediaAuthorization.user_id == user_id, MediaAuthorization.created_at >= start))
-        if int(total or 0) > int(os.getenv("MEDIA_DAILY_QUOTA_BYTES", str(1024**3))):
-            state.blocked_until = start + DAY
-            await db.flush()
+
+    # Daily quota, checked on every authorization (not every 20th). The
+    # authorization row for this request was flushed above, so its declared
+    # size is already part of the sum: this measures "recorded bytes
+    # including this request". Rejected and deleted objects still count, so
+    # re-uploading after a violation cannot reset the budget; rows that
+    # expired without ever being uploaded have recorded_size zeroed by the
+    # verifier, so they don't. Crossing the quota blocks this user until
+    # UTC midnight.
+    day_start = int(
+        datetime.now(timezone.utc)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .timestamp()
+    )
+    total = await db.scalar(
+        select(func.coalesce(func.sum(MediaAuthorization.recorded_size), 0)).where(
+            MediaAuthorization.server_id == settings.server_id,
+            MediaAuthorization.user_id == user_id,
+            MediaAuthorization.created_at >= day_start,
+        )
+    )
+    if int(total or 0) > int(os.getenv("MEDIA_DAILY_QUOTA_BYTES", str(1024**3))):
+        state.blocked_until = day_start + DAY
+        await db.flush()
+        raise HTTPException(
+            429,
+            "Daily upload quota exceeded",
+            headers={"Retry-After": str(state.blocked_until - now)},
+        )

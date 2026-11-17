@@ -38,25 +38,25 @@ async def create_root_user():
     try:
         # Generate UUID for root user (36 characters)
         root_user_id = str(uuid4())
-        
+
         print("Generating root user encrypted token...")
         print(f"User ID: {root_user_id}")
-        
+
         # Create encrypted token
         token_data = await create_encrypted_token(
-            root_user_id,
-            settings.root_password
+            settings.root_password,
+            {"user_id": root_user_id, "type": "root"},
         )
-        
+
         print("\n" + "="*80)
         print("ROOT USER CREATED SUCCESSFULLY")
         print("="*80)
-        print(f"\nUser ID: {token_data['user_id']}")
-        print(f"Encrypted Token: {token_data['token']}")
+        print(f"\nUser ID: {root_user_id}")
+        print(f"Encrypted Token: {token_data['security_token']}")
         print(f"Salt Version: {token_data['salt_version']}")
         print("\nSave these credentials securely!")
         print("="*80 + "\n")
-        
+
         return True
         
     except Exception as e:

@@ -33,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 # Tune these to your actual data shapes. Keep them well below what your
 # middleware allows in bytes, since a 200KB budget can still encode a
 # surprising number of nodes if values are short.
-MAX_STRING_LENGTH = 10_000
+MAX_STRING_LENGTH = 1_000
 MAX_COLLECTION_ITEMS = 1_000
 MAX_DEPTH = 10
 MAX_TOTAL_NODES = 10_000  # guards against wide+deep combinations

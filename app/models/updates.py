@@ -267,7 +267,7 @@ class Comment(BaseModel):
     media: bool = False
     nickname: Optional[str] = Field(None, description="The name of the poster", max_length=15) 
     avatar: Optional[str] = Field(None, max_length=100, description="Avatar spec or URL for the poster")
-    text: str = Field(..., description="Not encrypted text")  
+    text: str = Field(..., description="Not encrypted text", max_length=1000)  
 
 
 class DeleteComment(BaseModel):

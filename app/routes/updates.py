@@ -599,6 +599,12 @@ async def mark_update_read(
     """
     Record a view (once per user per update) and optionally like, follow,
     dislike, or unfollow the poster.
+
+    One like and one dislike per person: the caller's vote lives on their
+    update_views row. Repeating a vote is a no-op, and voting the other way
+    moves it (the previous counter is decremented), so a user can never stack
+    a like and a dislike on the same post. If a request carries both like and
+    dislike, the dislike wins.
     """
     user_id = user.get("sub")
 
@@ -610,15 +616,76 @@ async def mark_update_read(
     if exists.first() is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Update not found or expired")
 
-    # The composite primary key is the "count once" guard. This insert has its
-    # own transaction: on Postgres a failed statement poisons the one it is in.
-    first_view = True
-    try:
-        db.add(UpdateView(update_id=mark.update_id, user_id=user_id))
+    # Dislike wins when a request carries both (same convention as the
+    # follow/unfollow pair below).
+    like_request = mark.like and not mark.dislike
+    dislike_request = mark.dislike
+
+    # The composite primary key is the "count once" guard, and the row also
+    # carries this user's like/dislike state. Read it under a row lock so
+    # concurrent votes for the same (update, user) pair serialise.
+    first_view = False
+    previously_liked = previously_disliked = False
+    view_row = (
+        await db.execute(
+            select(UpdateView)
+            .where(
+                UpdateView.update_id == mark.update_id,
+                UpdateView.user_id == user_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    if view_row is not None:
+        # Repeat visit: derive the counter deltas from what actually changed.
+        previously_liked = view_row.liked
+        previously_disliked = view_row.disliked
+        if dislike_request:
+            view_row.disliked = True
+            view_row.liked = False
+        elif like_request:
+            view_row.liked = True
+            view_row.disliked = False
         await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        first_view = False
+    else:
+        # First visit: the insert itself is the count-once guard. This has
+        # its own transaction: on Postgres a failed statement poisons the
+        # one it is in.
+        try:
+            db.add(
+                UpdateView(
+                    update_id=mark.update_id,
+                    user_id=user_id,
+                    liked=like_request,
+                    disliked=dislike_request,
+                )
+            )
+            await db.commit()
+            first_view = True
+        except IntegrityError:
+            # A concurrent first visit won the race; re-read the winner's
+            # row and fold this vote in on top of it.
+            await db.rollback()
+            view_row = (
+                await db.execute(
+                    select(UpdateView)
+                    .where(
+                        UpdateView.update_id == mark.update_id,
+                        UpdateView.user_id == user_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one()
+            previously_liked = view_row.liked
+            previously_disliked = view_row.disliked
+            if dislike_request:
+                view_row.disliked = True
+                view_row.liked = False
+            elif like_request:
+                view_row.liked = True
+                view_row.disliked = False
+            await db.commit()
 
     # Atomic increments in a single UPDATE, never read-modify-write. An
     # unfollow decrements follows, clamped at 0. If a request carries both
@@ -626,16 +693,20 @@ async def mark_update_read(
     values = {}
     if first_view:
         values["views"] = Update.views + 1
-    if mark.like:
+    if like_request and not previously_liked:
         values["likes"] = Update.likes + 1
+    if like_request and previously_disliked:
+        values["dislikes"] = case((Update.dislikes > 0, Update.dislikes - 1), else_=0)
+    if dislike_request and not previously_disliked:
+        values["dislikes"] = Update.dislikes + 1
+    if dislike_request and previously_liked:
+        values["likes"] = case((Update.likes > 0, Update.likes - 1), else_=0)
     if mark.follow:
         values["follows"] = Update.follows + 1
     if mark.unfollow:
         values["follows"] = case(
             (Update.follows > 0, Update.follows - 1), else_=0
         )
-    if mark.dislike:
-        values["dislikes"] = Update.dislikes + 1
 
     if values:
         await db.execute(

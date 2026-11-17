@@ -22,7 +22,6 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, status, Depends
 from pydantic import BaseModel, Field
-from redis.asyncio import Redis
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,9 +30,7 @@ from app.database.models import InvitePin as InvitePinRow
 from app.database.models import ReportPost as ReportPostRow
 from app.database.models import Update, UpdateCategory
 from app.models.updates import UpdatesResponse, updatesModel
-from app.routes.message import online_count
 from app.routes.updates import _create_update, _live, expiration
-from app.utility._redis import get_redis_client
 from app.utility.auth import (
     issue_session,
     require_admin_auth,
@@ -358,12 +355,3 @@ async def revoke_invite_pin(
             detail="No live pin with that pin_id",
         )
     return {"pin_id": payload.pin_id, "revoked": True}
-
-
-@router.get("/presence/count")
-async def presence_count(
-    user: dict = Depends(require_jwe_auth),
-    redis: Redis = Depends(get_redis_client),
-):
-    count = await online_count(redis)
-    return {"online": count}

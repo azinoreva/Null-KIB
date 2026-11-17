@@ -46,38 +46,6 @@ class Settings:
             raise ValueError("DATABASE_URL must use the postgresql+asyncpg:// URL scheme.")
         object.__setattr__(self, "database_url", database_url)
 
-    federation_private_key: str = os.getenv("FEDERATION_PRIVATE_KEY", "")
-    federation_public_key: str = os.getenv("FEDERATION_PUBLIC_KEY", "")
-    directory_url: str = os.getenv("DIRECTORY_URL", "")
-    server_public_url: str = os.getenv("SERVER_PUBLIC_URL", "")
-    directory_refresh_seconds: int = int(os.getenv("DIRECTORY_REFRESH_SECONDS", str(24 * 60 * 60)))
-    directory_timeout_seconds: float = float(os.getenv("DIRECTORY_TIMEOUT_SECONDS", "10"))
-
-    s2s_rest_threshold: int = int(os.getenv("S2S_REST_THRESHOLD", "5"))
-    s2s_rest_window_seconds: int = int(os.getenv("S2S_REST_WINDOW_SECONDS", "60"))
-    s2s_ws_idle_seconds: int = int(os.getenv("S2S_WS_IDLE_SECONDS", "300"))
-    s2s_ws_idle_sweep_seconds: int = int(os.getenv("S2S_WS_IDLE_SWEEP_SECONDS", "15"))
-    s2s_ws_enabled: bool = os.getenv("S2S_WS_ENABLED", "1") not in ("0", "false", "False")
-    s2s_ws_connect_timeout: float = float(os.getenv("S2S_WS_CONNECT_TIMEOUT", "5"))
-
-    federation_clock_skew_seconds: int = int(os.getenv("FEDERATION_CLOCK_SKEW_SECONDS", "60"))
-    federation_nonce_ttl_seconds: int = int(os.getenv("FEDERATION_NONCE_TTL_SECONDS", "300"))
-
-    # Coordinator (Null-service) driven link handshake. Peers are no longer
-    # discovered from a directory; every channel opens through a coordinator
-    # minted single-use token.
-    coordinator_url: str = os.getenv("NULL_COORDINATOR_URL", "")
-    link_timeout_seconds: float = float(os.getenv("LINK_TIMEOUT_SECONDS", "10"))
-    # How long the initiator waits for the peer's return dial after the link
-    # call. The dial is outbound from the recipient, so this must cover the
-    # coordinator lookup plus the peer's own connect to us.
-    link_dial_deadline_seconds: float = float(os.getenv("LINK_DIAL_DEADLINE_SECONDS", "8"))
-
-    # Outbox: messages are stored in the database before any connection is
-    # prepared, and drain once the link is live. This bounds the retries.
-    outbox_max_attempts: int = int(os.getenv("OUTBOX_MAX_ATTEMPTS", "50"))
-    outbox_sweep_seconds: float = float(os.getenv("OUTBOX_SWEEP_SECONDS", "15"))
-
     database_url: str = os.getenv(
         "DATABASE_URL",
         "postgresql+asyncpg://postgres:postgres@localhost:5432/null",

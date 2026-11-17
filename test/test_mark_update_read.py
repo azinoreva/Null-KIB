@@ -84,6 +84,56 @@ class MarkUpdateReadTests(unittest.TestCase):
 
         return asyncio.run(run())
 
+    def _run_votes(self, calls: list[dict]) -> dict:
+        """Send a sequence of mark_update_read calls as one viewer and
+        return the final counters plus the stored vote row."""
+
+        async def run():
+            engine = create_async_engine("sqlite+aiosqlite://")
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session = async_sessionmaker(engine, expire_on_commit=False)()
+            try:
+                row = self._make_update()
+                session.add(row)
+                await session.commit()
+                # Capture now: a later IntegrityError rollback expires the
+                # instance, and touching its attributes outside a greenlet
+                # raises MissingGreenlet.
+                update_id = row.update_id
+
+                for call in calls:
+                    await mark_update_read(
+                        mark=MarkUpdateRead(update_id=update_id, **call),
+                        user={"sub": "viewer-1"},
+                        db=session,
+                    )
+
+                stored = (
+                    await session.execute(
+                        select(Update).where(Update.update_id == update_id)
+                    )
+                ).scalar_one()
+                vote = (
+                    await session.execute(
+                        select(UpdateView).where(
+                            UpdateView.update_id == update_id
+                        )
+                    )
+                ).scalar_one()
+                return {
+                    "views": stored.views,
+                    "likes": stored.likes,
+                    "dislikes": stored.dislikes,
+                    "liked": vote.liked,
+                    "disliked": vote.disliked,
+                }
+            finally:
+                await session.close()
+                await engine.dispose()
+
+        return asyncio.run(run())
+
     def test_unfollow_decrements_follows(self):
         self.assertEqual(self._run(False, True, seed_follows=3)["follows"], 2)
 
@@ -96,6 +146,54 @@ class MarkUpdateReadTests(unittest.TestCase):
     def test_view_counts_once_per_user(self):
         result = self._run(False, False, seed_follows=0)
         self.assertEqual(result["views"], 1)
+
+    def test_first_like_counts_once(self):
+        result = self._run_votes([{"like": True}])
+        self.assertEqual(
+            (result["views"], result["likes"], result["liked"]), (1, 1, True)
+        )
+
+    def test_repeated_like_is_a_noop(self):
+        result = self._run_votes([{"like": True}, {"like": True}, {"like": True}])
+        self.assertEqual(result["likes"], 1)
+
+    def test_first_dislike_counts_once(self):
+        result = self._run_votes([{"dislike": True}])
+        self.assertEqual(
+            (result["views"], result["dislikes"], result["disliked"]),
+            (1, 1, True),
+        )
+
+    def test_repeated_dislike_is_a_noop(self):
+        result = self._run_votes([{"dislike": True}, {"dislike": True}])
+        self.assertEqual(result["dislikes"], 1)
+
+    def test_dislike_moves_the_vote(self):
+        """Liking then disliking decrements the like and counts the dislike."""
+        result = self._run_votes([{"like": True}, {"dislike": True}])
+        self.assertEqual((result["likes"], result["dislikes"]), (0, 1))
+        self.assertEqual((result["liked"], result["disliked"]), (False, True))
+
+    def test_like_moves_the_vote(self):
+        """Disliking then liking decrements the dislike and counts the like."""
+        result = self._run_votes([{"dislike": True}, {"like": True}])
+        self.assertEqual((result["likes"], result["dislikes"]), (1, 0))
+        self.assertEqual((result["liked"], result["disliked"]), (True, False))
+
+    def test_double_flag_request_dislike_wins(self):
+        result = self._run_votes([{"like": True, "dislike": True}])
+        self.assertEqual((result["likes"], result["dislikes"]), (0, 1))
+
+    def test_vote_can_move_back_and_forth_once_each(self):
+        result = self._run_votes(
+            [
+                {"like": True},
+                {"dislike": True},
+                {"like": True},
+                {"dislike": True},
+            ]
+        )
+        self.assertEqual((result["likes"], result["dislikes"]), (0, 1))
 
 
 if __name__ == "__main__":

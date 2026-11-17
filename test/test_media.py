@@ -108,6 +108,15 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.status, "pending")
         self.assertEqual(len(s3.calls), 1)
 
+    async def test_never_uploaded_expiry_zeroes_recorded_size(self):
+        error = ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        row = SimpleNamespace(object_id="id", user_id="user", object_key="u/k", status="pending", created_at=1, upload_expires_at=int(media.time.time()) - 10, authorized_maximum=100, recorded_size=30, actual_size=None, violation=False, cleanup_attempts=0)
+        db, s3 = FakeDB(rows=[row], current=row), FakeS3(error=error)
+        with patch.object(media, "_storage", return_value=s3), patch.object(media, "_bucket", return_value="bucket"):
+            await media.verify_pending_batch(db)
+        self.assertEqual(row.status, "expired")
+        self.assertEqual(row.recorded_size, 0)
+
     async def test_download_head_verifies_and_updates_before_signing(self):
         row = SimpleNamespace(object_id="id", user_id="user", object_key="u/k", status="pending", created_at=1, retention_expires_at=9999999999, authorized_maximum=100, recorded_size=40, actual_size=None)
         db, s3 = FakeDB(current=row), FakeS3(size=90)
@@ -141,22 +150,31 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status_code, 429)
         self.assertEqual(error.exception.headers["Retry-After"], "240")
 
-    async def test_quota_checkpoint_every_twenty_authorizations(self):
-        state = SimpleNamespace(user_id="user", issued_count=19, blocked_until=0, last_issued_at=0)
+    async def test_daily_quota_exceeded_blocks_until_midnight(self):
+        state = SimpleNamespace(user_id="user", issued_count=5, blocked_until=0, last_issued_at=0)
         class QuotaDB(FakeDB):
             async def execute(self, _statement):
                 self.calls += 1
                 return Result(row=state)
             async def scalar(self, _statement):
-                self.sum_calls = getattr(self, "sum_calls", 0) + 1
-                return 20 if self.sum_calls == 1 else 1024**3 + 1
+                # The daily recorded-size sum, including this request.
+                return 1024**3 + 1
         db = QuotaDB()
-        fake_engine = SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
-        with patch("app.database.db.engine", fake_engine):
+        with self.assertRaises(HTTPException) as error:
             await media._advance_quota_counter(db, "user")
-        self.assertEqual(state.issued_count, 20)
-        self.assertEqual(db.sum_calls, 2)
-        self.assertGreater(state.blocked_until, 0)
+        self.assertEqual(error.exception.status_code, 429)
+        self.assertGreater(state.blocked_until, int(media.time.time()))
+        self.assertLessEqual(state.blocked_until - int(media.time.time()), 86400)
+
+    async def test_daily_quota_under_limit_passes(self):
+        state = SimpleNamespace(user_id="user", issued_count=1, blocked_until=0, last_issued_at=0)
+        class QuotaDB(FakeDB):
+            async def execute(self, _statement):
+                return Result(row=state)
+            async def scalar(self, _statement):
+                return 1024**3 - 1
+        await media._advance_quota_counter(QuotaDB(), "user")
+        self.assertEqual(state.blocked_until, 0)
 
     async def test_delete_permission_is_owner_scoped(self):
         row = SimpleNamespace(user_id="someone-else", status="available")

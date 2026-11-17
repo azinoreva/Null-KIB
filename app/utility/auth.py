@@ -53,8 +53,13 @@ def verify_passport(passport: str) -> dict:
 
     if payload.get("typ") != "passport" or payload.get("v") != 1:
         raise ValueError("invalid passport")
-    if payload["exp"] < datetime.now(timezone.utc).timestamp():
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)):
+        raise ValueError("invalid passport")
+    if exp < datetime.now(timezone.utc).timestamp():
         raise ValueError("passport expired")
+    if not payload.get("sub") or not payload.get("pub"):
+        raise ValueError("invalid passport")
 
     return payload
 
@@ -204,6 +209,33 @@ async def require_jwe_auth(
     payload = await verify_access_token(token)
     request.state.user_id = payload.get("sub")
     return payload
+
+
+def identify_token_sub(token: str | None) -> str | None:
+    """Best-effort subject extraction for rate-limit keying.
+
+    The limiter middleware runs before the route's auth dependency, so it
+    decodes the bearer token itself to key per-account budgets. The signature
+    IS verified (a forged sub must not consume someone else's budget);
+    expiry is NOT (an expired token still identifies the same account, so
+    its budget must not reset). Never raises: any failure means "unknown",
+    and the limiter falls back to IP+UA keying.
+    """
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(
+            token.strip(),
+            _get_jws_secret(),
+            algorithms=["HS256"],
+            options={"verify_exp": False},
+        )
+    except Exception:
+        # Includes HTTPException when the secret is unconfigured: the limiter
+        # must degrade to IP keying, not turn every request into a 500.
+        return None
+    sub = payload.get("sub")
+    return sub if sub else None
 
 
 async def verify_user_or_admin_token(token: str) -> dict[str, Any]:
@@ -487,16 +519,31 @@ async def verify_invitation_token(
     return user_id
 
 
-def _derive_encryption_key(password: str, salt: str, salt_version: int = 1) -> jwk.JWK:
-    combined = f"{password}:{salt}:{salt_version}".encode("utf-8")
-    key_bytes = hashlib.sha256(combined).digest()
+# Salt version 2 stretches the password with PBKDF2 before it becomes the JWE
+# key, so a stolen token cannot be brute-forced at SHA-256 speed. Version 1
+# tokens (single unsalted SHA-256) remain decryptable for compatibility.
+PBKDF2_ITERATIONS = 600_000
+MAX_TOKEN_PASSWORD_LENGTH = 20
+
+
+def _derive_encryption_key(password: str, salt: str, salt_version: int) -> jwk.JWK:
+    if salt_version == 2:
+        combined = f"{password}:{salt}".encode("utf-8")
+        key_bytes = hashlib.pbkdf2_hmac(
+            "sha256", combined, salt.encode("utf-8"), PBKDF2_ITERATIONS
+        )
+    else:
+        # Legacy v1: one SHA-256 round, kept only to decrypt tokens issued
+        # before the stretched scheme existed.
+        combined = f"{password}:{salt}:{salt_version}".encode("utf-8")
+        key_bytes = hashlib.sha256(combined).digest()
     return jwk.JWK(kty="oct", k=base64url_encode(key_bytes))
 
 
 async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]:
-    salt_version = 1
+    salt_version = 2
     salt = hashlib.sha256(str(uuid4()).encode()).hexdigest()[:16]
-    salt_with_version = f"{salt_version}:{salt}"
+
     key = _derive_encryption_key(password, salt, salt_version)
 
     payload: dict[str, Any] = {**details}
@@ -507,21 +554,26 @@ async def create_encrypted_token(password: str, details: dict) -> dict[str, Any]
     token.add_recipient(key)
     encrypted_token = token.serialize(compact=True)
 
-    formatted_token = f"{salt_with_version}:{encrypted_token}"
+    formatted_token = f"{salt_version}:{salt}:{encrypted_token}"
     return {"security_token": formatted_token, "salt_version": salt_version}
 
 
 async def decrypt_token(token: str, password: str) -> dict:
     try:
-        if len(password) > 20:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be max 15 characters")
+        if len(password) > MAX_TOKEN_PASSWORD_LENGTH:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Password must be max {MAX_TOKEN_PASSWORD_LENGTH} characters",
+            )
 
         parts = token.split(":", 2)
         if len(parts) != 3:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token format")
 
         salt_version, salt, jwe_token = parts
-        key = _derive_encryption_key(password, salt, salt_version)
+        if salt_version not in ("1", "2"):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token format")
+        key = _derive_encryption_key(password, salt, int(salt_version))
 
         jwe_obj = jwe.JWE()
         jwe_obj.deserialize(jwe_token)
@@ -529,6 +581,8 @@ async def decrypt_token(token: str, password: str) -> dict:
         payload = json.loads(jwe_obj.payload.decode("utf-8"))
         return {**payload}
 
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
 

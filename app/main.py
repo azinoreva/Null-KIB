@@ -1,6 +1,7 @@
-import os, hashlib, json, asyncio, re, time
+import asyncio, re, time
+from contextlib import asynccontextmanager
 from uuid import uuid4
-from fastapi import APIRouter, FastAPI, WebSocket, WebSocketDisconnect, HTTPException, status, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
 import redis.asyncio as aioredis
@@ -10,19 +11,15 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Scope, Receive, Send
 from pathlib import Path
 from app.log import logger, redact
+from app.utility.auth import identify_token_sub
 from app.utility.limiter import Limiter
 from app.utility._redis import get_redis_client, close_redis, init_redis
 from app.rules import rules
 from app.utility.config import settings
-from app.utility import peers
-from app.utility.peers import start_socket_sweeper, stop_all
-from app.utility.relay import start_outbox_sweeper, stop_outbox_sweeper
-from app.utility.link_keys import load_link_private_key
-from app.routes import federation as federation_routes
 from app.routers import api_router
 from app.database.db import check_db, get_db, close_db, init_db
 from app.utility.bans import load_bans_into_redis
-from app.database.sweeper import stop_sweeper, start_sweeper
+from app.database.sweeper import stop_sweeper, start_sweeper, prune_orphan_comments
 from app.routes.media import start_media_worker, stop_media_worker
 from app.utility.update_feed_cache import update_feed_cache
 
@@ -44,18 +41,6 @@ class RequestLoggingMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
-        if scope["type"] == "websocket":
-            path = scope.get("path", "")
-            try:
-                logger.info("WebSocket started path=%s", path)
-                await self.app(scope, receive, send)
-            except Exception:
-                logger.exception("Unhandled WebSocket error path=%s", path)
-                raise
-            finally:
-                logger.info("WebSocket ended path=%s", path)
-            return
-
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -136,6 +121,16 @@ class RateLimitMiddleware:
         rule = self._find_matching_rule(path)
 
         if rule:
+            # Key per-account when a bearer token is present. The middleware
+            # runs before the route's auth dependency, so identify_token_sub
+            # does the signature-verified decode here and primes
+            # request.state.user_id for limiter.get_identifier. Unauthenticated
+            # (or invalid-token) requests fall back to IP+UA keying.
+            auth_header = request.headers.get("authorization", "")
+            if auth_header.lower().startswith("bearer "):
+                sub = identify_token_sub(auth_header[len("bearer "):])
+                if sub:
+                    request.state.user_id = sub
             allowed, stage = await self.limiter.hit(rule, request, path)
             if not allowed:
                 delay = min((stage + 1) * 1.5, 6)
@@ -283,11 +278,45 @@ class BodySizeLimiter:
             await response(scope, receive, send)
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # startup, in dependency order: Redis, then the database, then the
+    # background workers that use both.
+    await init_redis(settings.redis_url)
+    app.state.redis = get_redis_client()
+    logger.info("Startup: Redis initialized and stored on app.state.redis")
+    await init_db()
+    await check_db()
+    # Rebuild the Redis ban set from the DB: the DB is the durable record,
+    # Redis is the hot list that passport checks bounce against.
+    banned = await load_bans_into_redis()
+    logger.info("Startup: ban list synced into Redis (%s banned user ids)", banned)
+    # The sweeper deletes DB rows before their LMDB comments; a crash between
+    # the two leaves orphaned comment lists. Reconcile on boot so nothing
+    # survives a crash forever.
+    orphans = await prune_orphan_comments()
+    if orphans:
+        logger.info("Startup: pruned %s orphaned LMDB comment lists", orphans)
+    await start_sweeper()
+    await start_media_worker()
+
+    yield
+
+    # shutdown, before close_redis
+    await stop_media_worker()
+    await stop_sweeper()
+    update_feed_cache.close()
+    await close_db()
+    await close_redis()
+    logger.info("Shutdown: Redis connection closed")
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Null-Backend",
         docs_url="/docs",
-        redoc_url="/redoc"
+        redoc_url="/redoc",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -347,44 +376,6 @@ def create_app() -> FastAPI:
             status_code=500,
             content={"detail": "Internal server error", "request_id": getattr(request.state, "request_id", "unknown")},
         )
-
-    @app.on_event("startup")
-    async def startup_event():
-        await init_redis(settings.redis_url)
-        app.state.redis = get_redis_client()
-        logger.info("Startup: Redis initialized and stored on app.state.redis")
-        # startup, after init_redis
-        await init_db()
-        await check_db()
-        # Rebuild the Redis ban set from the DB: the DB is the durable record,
-        # Redis is the hot list that passport checks bounce against.
-        banned = await load_bans_into_redis()
-        logger.info("Startup: ban list synced into Redis (%s banned user ids)", banned)
-        await start_sweeper()
-        await start_media_worker()
-        # Federation: link sockets route inbound frames to the delivery path,
-        # and the outbox sweeper drains messages that are already durable.
-        peers.set_inbound_handler(federation_routes.handle_remote_frame)
-        try:
-            load_link_private_key()  # fail fast: the handshake needs it
-        except Exception as exc:
-            logger.warning("Link key unavailable at startup: %s", exc)
-        await start_outbox_sweeper(app.state.redis)
-        await start_socket_sweeper()
-        
-
-
-    @app.on_event("shutdown")
-    async def shutdown_event():
-        await stop_outbox_sweeper()
-        await stop_all()
-        # shutdown, before close_redis
-        await stop_media_worker()
-        await stop_sweeper()
-        update_feed_cache.close()
-        await close_db()
-        await close_redis()
-        logger.info("Shutdown: Redis connection closed")
 
     @app.get("/")
     async def root() -> dict:

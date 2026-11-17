@@ -39,6 +39,27 @@ def _add_missing_avatar_columns(connection) -> None:
             )
 
 
+def _add_interaction_columns(connection) -> None:
+    """Patch liked/disliked vote columns into update_views.
+
+    ``create_all`` only creates missing tables; it never alters an existing
+    one, so a database made before per-user votes existed would fail every
+    mark_update_read with "no such column".
+    """
+    inspector = inspect(connection)
+    if not inspector.has_table("update_views"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("update_views")}
+    for column in ("liked", "disliked"):
+        if column not in columns:
+            connection.execute(
+                text(
+                    f"ALTER TABLE update_views "
+                    f"ADD COLUMN {column} BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+
+
 def _drop_legacy_safety_column(connection) -> None:
     """Remove the standalone safety column now that safety is nested in annotations."""
     inspector = inspect(connection)
@@ -55,6 +76,7 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_add_missing_avatar_columns)
         await conn.run_sync(_drop_legacy_safety_column)
+        await conn.run_sync(_add_interaction_columns)
         has_legacy_comments = await conn.run_sync(
             lambda connection: inspect(connection).has_table("comments")
         )

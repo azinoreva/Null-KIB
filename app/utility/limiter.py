@@ -1,4 +1,6 @@
 
+import ipaddress
+import os
 import time
 from app.utility.lua_script import Script as LUA_SCRIPT
 from app.utility._redis import get_redis_client
@@ -8,14 +10,42 @@ from redis.exceptions import WatchError
 
 
 
+def _trusted_proxies() -> frozenset:
+    """Peers whose X-Forwarded-For header we believe.
+
+    Configured via TRUSTED_PROXIES (comma-separated IPs or CIDRs). Empty by
+    default: a direct client's XFF header is never trusted, because it is
+    trivially spoofable and would let one caller rotate fake IPs to multiply
+    every IP-keyed budget.
+    """
+    networks = []
+    for part in os.getenv("TRUSTED_PROXIES", "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            continue
+    return frozenset(networks)
+
+
 # Function that helps get real ip address like x-forwarded-for header for users behind cloudflare or other cdn services can be added here in the future
 def get_client_ip(request):
-    x_forwarded_for = request.headers.get("x-forwarded-for")
-    if x_forwarded_for:
-        ip = x_forwarded_for.split(",")[0].strip()
-    else:
-        ip = request.client.host
-    return ip
+    """The client IP used for rate-limit keying.
+
+    X-Forwarded-For is honoured only when the direct peer is a configured
+    trusted proxy (TRUSTED_PROXIES). For everyone else the socket address is
+    the client IP -- it cannot be forged.
+    """
+    client_host = request.client.host if request.client else None
+    if client_host:
+        peer = ipaddress.ip_address(client_host)
+        if any(peer in network for network in _trusted_proxies()):
+            x_forwarded_for = request.headers.get("x-forwarded-for")
+            if x_forwarded_for:
+                return x_forwarded_for.split(",")[0].strip()
+    return client_host or "unknown"
 
 class Limiter:
     def __init__(self, redis=None):
@@ -50,8 +80,8 @@ class Limiter:
     def get_identifier(self, request):
         user_id = getattr(request.state, "user_id", None)
 
-       
-        if user_id and request.url.path not in ("/auth", "/register"):
+
+        if user_id:
             return f"user:{user_id}"
 
         ip = get_client_ip(request)
@@ -93,7 +123,10 @@ class Limiter:
             args=[now, max_stage] + rules
         )
 
-        allowed = bool(result[0])
+        # The Lua reply is a multi-bulk of bulk strings, which decode_responses
+        # turns into the STRINGS "1"/"0" -- and bool("0") is True, so a plain
+        # bool() would allow every denied request. Compare as integers.
+        allowed = int(result[0]) == 1
         stage = int(result[1])
 
         return allowed, stage
