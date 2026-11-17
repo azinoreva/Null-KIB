@@ -1,0 +1,266 @@
+## Start registration with phone number
+curl -X 'POST' \
+  'http://127.0.0.1:8000/api/auth/create-new-user-preprocess' \
+  -H 'accept: application/json' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "phone_number": "+2347049195903"
+}'
+
+{
+  "phone_number": "2347049195903",
+  "otp_sent": true,
+  "message": "A pin has been sent to your phone number. It will expire in 10 minutes.",
+  "otp": 756102
+}
+
+## Complete registration
+curl -X 'POST' \
+  'http://127.0.0.1:8000/api/auth/create-new-user-postprocess' \
+  -H 'accept: application/json' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "phone_number": "+2347049195903",
+  "pin": "756102",
+  "password": "Azino@123",
+  "encrypted_blob": "#Azino@123#"
+}'
+
+
+{
+  "user_id": "44a441e1-7490-4102-8d20-c910c876b793",
+  "salt_version": "v1",
+  "security_token": "v1:5c02634b0a6e3d19:eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwidHlwIjoiSldFIn0..0P5WjLBRp7Ue2awU.S6BYo2s-Q5wC2r3XCK45Ostj8RUNhJfErNp_K5LhANPXsxMOyXjR6NVTFjZkJHeO7ZdpQOgSTw7qNK5dYxFNZgwy8XpIxriJq4YfQ1PfB3qA5Y046LdClta8KQv-zNpsc2ytGwNHFHDz-tkhApUTDYnH-aYyXFvkuiki78MgDRWsPfu31NCFopvG4mMcVErvbX_7CFLdr7zj7Qh5_YFK9ttrldTO-Sr0rmmUgq7EGF9sHdgnTEfrQhvTvs9UTT9XcFjhVIptxxf3TGJA2lpzjIzG8oEsYQsDdFB0y-BInZAPDRggfKY6WkpGYNJhYfJX-2uZaQFOvpxaK0uchrEk0D3ejFuLmPjaUlID-QvXqrFoh5XeSJ5pdSZssLKcbTLd33yevz-XMbzSkBPWFShZr3v2cFNWrY6YSYPm8_wRKoM7hFuBXFH8WK2RQzYvhHPnJt4-Wi1KKHxIR4mTFH9Is0UGlSO9kxix33QhODTToH7JsY8.wKFS-PIThADzTJLJsjr_jA",
+  "schema_version": 1,
+  "recovery_type": "standard",
+  "invitation_count": 0
+}
+
+
+
+
+{
+  "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIzY2QyN2VmMy02YTA4LTQ4MmItOTA2Zi05Y2ZkZGMxNDMwNDEiLCJpYXQiOjE3ODgyNTYzMzgsImV4cCI6MTc4ODM0MjczOH0.UUFV0StqEpfZGD3ZqrP0BZiWClEG4XFLt8pA6XkALyA",
+  "refresh_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIzY2QyN2VmMy02YTA4LTQ4MmItOTA2Zi05Y2ZkZGMxNDMwNDEiLCJpYXQiOjE3ODgyNTYzMzgsImV4cCI6MTc4ODg2MTEzOCwidHlwZSI6InJlZnJlc2hfdG9rZW4ifQ.I6DOnXdhno9gLQn4HzLRi7S12RT73r3qpRmiqYEocZA",
+  "expires": 86400
+}
+
+
+
+
+
+
+
+
+
+
+
+
+Exactly. **That is probably the better architecture.** It removes the need for NULL Main to maintain a permanent SSE connection to every user just for this one edge case.
+
+The key is to make **"exchange list check" part of the app's normal online handshake**.
+
+### Normal startup
+
+Whenever NULL opens:
+
+```text
+App starts
+   ↓
+Connect / authenticate normally
+   ↓
+CALL NULL Main
+   ↓
+"Do you have any pending exchanges for me?"
+   ↓
+NULL Main
+   ├── No → continue normally
+   └── Yes → return pending exchanges
+```
+
+So the client might make something conceptually like:
+
+```http
+POST /v1/exchange/pull
+```
+
+with the user's authenticated identity.
+
+NULL Main responds:
+
+```json
+{
+  "exchanges": [
+    {
+      "exchange_id": "...",
+      "from_user": "...",
+      "reason": "route_unavailable",
+      "created_at": "..."
+    }
+  ]
+}
+```
+
+The client then processes those exchanges.
+
+---
+
+## The really nice part
+
+Suppose Alice's Church Server dies.
+
+Alice tries:
+
+```text
+Alice → Church Server → Bob
+                     ✕
+```
+
+She gets your defined `send_endpoint = 404`.
+
+Alice then tells NULL Main:
+
+```text
+"Bob needs a route negotiation."
+```
+
+NULL Main simply stores a **pending exchange** for Bob.
+
+It doesn't need to contact Bob.
+
+Later Bob opens NULL:
+
+```text
+Bob → NULL Main
+      "Any pending exchanges?"
+```
+
+NULL Main:
+
+```text
+YES
+Alice wants to negotiate a new route.
+```
+
+Bob responds with his server list.
+
+Then the negotiation can proceed.
+
+---
+
+# And this makes NULL Main dramatically simpler
+
+You no longer have:
+
+```text
+NULL Main
+ ├── millions of permanent SSE connections
+ ├── presence management
+ ├── notification infrastructure
+ └── route negotiation
+```
+
+Instead:
+
+```text
+NULL Main
+ ├── identity registry
+ ├── pending exchanges
+ └── route negotiation/control messages
+```
+
+It's basically a **mailbox for control-plane events**.
+
+And that's a very different scaling problem.
+
+A pending exchange might be tiny:
+
+```text
+exchange_id
+recipient_id
+sender_id
+exchange_type
+encrypted_payload
+created_at
+expires_at
+```
+
+You don't need to keep a massive live connection open.
+
+---
+
+## There's an even better consequence
+
+You can make the exchange endpoint **idempotent**.
+
+Every time the application comes online:
+
+```text
+PULL pending exchanges
+```
+
+If the request fails:
+
+```text
+try again next startup
+```
+
+If the application crashes halfway through processing:
+
+```text
+next startup → pull again
+```
+
+So you don't need to worry about "what if Bob missed the notification?"
+
+There **is no notification to miss**.
+
+NULL Main has a durable pending control event.
+
+---
+
+### The architecture becomes beautifully asymmetric
+
+**Normal communication:**
+
+```text
+Alice ───────► Server X ───────► Bob
+```
+
+**Route failure:**
+
+```text
+Alice ───────► NULL Main
+                  │
+                  │ pending exchange
+                  ▼
+              [mailbox]
+```
+
+**Bob comes online:**
+
+```text
+Bob ─────────► NULL Main
+                  │
+                  ▼
+            pending exchange
+                  │
+                  ▼
+              Bob client
+```
+
+**Route negotiated:**
+
+```text
+Alice ─────────► Common Server ─────────► Bob
+```
+
+And NULL Main goes back to doing basically nothing.
+
+That's actually a **much stronger design** than keeping everyone permanently connected to NULL Main.
+
+The important conceptual distinction is:
+
+> **NULL Main doesn't need to know that Bob is online. It only needs to guarantee that Bob can discover that something happened when he next comes online.**
+
+That's a much cheaper guarantee to provide.
