@@ -16,18 +16,7 @@ from app.utility.auth import require_jwe_auth
 
 router = APIRouter(tags=["connections"])
 
-# ---- Tunables ---------------------------------------------------------------
-MIN_EXPIRY_SECONDS       = 600            # 10 minutes
-MAX_EXPIRY_SECONDS       = 48 * 60 * 60   # 48 hours
-DEFAULT_EXPIRY_SECONDS   = 10 * 60        # preserves previous 10-minute default
-MAX_BRUTE_FORCE_DELAY    = 3600           # cap lockout at 1 hour
-BRUTE_FORCE_WINDOW       = 3600           # attempt counter resets after 1h
-SHAREABLE_CONTACT_TTL   = 60              # shareable contact links always expire after 60 seconds
-# -----------------------------------------------------------------------------
 
-class ServerClass(BaseModel):
-    """servers user is attached to"""
-    server_id: str = Field(..., description="The server id", max_length=20)
 class Contact(BaseModel):
     """A contact to send to another user."""
     username: str = Field(..., description="The name of the contact", max_length=50)
@@ -47,54 +36,6 @@ class ContactKey(BaseModel):
     contact_key: str = Field(..., min_length=10, max_length=11)
 
 
-# ---- Redis key helpers ------------------------------------------------------
-def _data_key(key: str) -> str:      return f"contact:data:{key}"
-def _owner_key(user_id: str) -> str: return f"contact:user:{user_id}"
-def _lock_key(user_id: str) -> str:  return f"bruteforce:contact:lock:{user_id}"
-def _count_key(user_id: str) -> str: return f"bruteforce:contact:count:{user_id}"
-
-
-# ---- Brute-force helpers ----------------------------------------------------
-async def _enforce_backoff(redis: Redis, user_id: str) -> None:
-    """Raise 429 if the user is currently locked out."""
-    ttl = await redis.ttl(_lock_key(user_id))
-    if ttl and ttl > 0:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Too many failed attempts. Try again in {ttl} seconds.",
-            headers={"Retry-After": str(ttl)},
-        )
-
-
-async def _record_failure(redis: Redis, user_id: str) -> None:
-    """Increment the failure counter and apply exponential backoff."""
-    count_key = _count_key(user_id)
-    lock_key = _lock_key(user_id)
-
-    attempts = await redis.incr(count_key)
-    # Reset the counter window on every failure.
-    await redis.expire(count_key, BRUTE_FORCE_WINDOW)
-
-    # 1s, 2s, 4s, 8s, ... capped at MAX_BRUTE_FORCE_DELAY.
-    delay = min(2 ** min(attempts - 1, 20), MAX_BRUTE_FORCE_DELAY)
-    await redis.set(lock_key, "1", ex=delay)
-
-
-async def _clear_failures(redis: Redis, user_id: str) -> None:
-    await redis.delete(_lock_key(user_id), _count_key(user_id))
-
-
-# ---- Atomic fetch-and-consume -----------------------------------------------
-# Returns the payload and consumes it atomically, preventing repeated fetches.
-FETCH_SCRIPT = """
-local value = redis.call('GET', KEYS[1])
-if not value then
-    return nil
-end
-redis.call('DEL', KEYS[1])
-return value
-"""
-
 
 
 # ---- Inbox (targeted drop) model ---------------------------------------------
@@ -102,12 +43,7 @@ class DropContactRequest(BaseModel):
     """Payload for dropping a contact directly into another user's inbox."""
     recipient_id: str = Field(..., description="The user ID of the recipient this contact is for", max_length=36)
     contact: Contact
-    expires_in: Optional[int] = Field(
-        None,
-        ge=MIN_EXPIRY_SECONDS,
-        le=MAX_EXPIRY_SECONDS,
-        description="Seconds the drop stays live. Defaults to 10 minutes.",
-    )
+    
 
 
 @router.post("/drop_contact")
