@@ -24,7 +24,7 @@ class Contact(BaseModel):
     bio: str = Field(..., description="The bio of the contact", max_length=500)
     public_key: str = Field(..., description="The Ed25519 identity public key of the contact", max_length=128)
     avatar: Optional[str] = Field(None, description="The avatar of the contact", max_length=1000)
-    
+    recipient_id: str = Field(..., description="The user ID of the recipient this contact is for", max_length=36)
 
 
 class SendContactRequest(BaseModel):
@@ -32,23 +32,10 @@ class SendContactRequest(BaseModel):
     contact: Contact
 
 
-class ContactKey(BaseModel):
-    contact_key: str = Field(..., min_length=10, max_length=11)
-
-
-
-
-# ---- Inbox (targeted drop) model ---------------------------------------------
-class DropContactRequest(BaseModel):
-    """Payload for dropping a contact directly into another user's inbox."""
-    recipient_id: str = Field(..., description="The user ID of the recipient this contact is for", max_length=36)
-    contact: Contact
-    
-
 
 @router.post("/drop_contact")
 async def drop_contact(
-    payload: DropContactRequest,
+    payload: Contact,
     user: dict = Depends(require_jwe_auth),
     db: AsyncSession = Depends(get_db),
 ):
