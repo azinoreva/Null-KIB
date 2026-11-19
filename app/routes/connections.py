@@ -62,13 +62,13 @@ async def drop_contact(
 
     contact_data = {
         "nickname": payload.username or payload.nickname,
-        "title": payload.contact.title,
-        "bio": payload.contact.bio,
-        "public_key": payload.contact.public_key,
-        "avatar": payload.contact.avatar,
+        "title": payload.title,
+        "bio": payload.bio,
+        "public_key": payload.public_key,
+        "avatar": payload.avatar,
     }
 
-    await save_contact_drop(db, payload.recipient_id, sender_id, contact_data, payload.expires_in or DEFAULT_EXPIRY_SECONDS)
+    await save_contact_drop(db, payload.recipient_id, sender_id, contact_data, 30*24*3600)
 
     return {"message": "Contact dropped successfully"}
 
