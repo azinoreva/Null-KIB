@@ -61,7 +61,7 @@ async def drop_contact(
         )
 
     contact_data = {
-        "nickname": payload.contact.username or payload.contact.nickname,
+        "nickname": payload.username or payload.nickname,
         "title": payload.contact.title,
         "bio": payload.contact.bio,
         "public_key": payload.contact.public_key,
