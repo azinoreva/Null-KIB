@@ -13,7 +13,7 @@ def _expiry(expires_in: int) -> int:
 
 def _drop_to_doc(row: ContactDrop) -> dict:
     return {
-        "username": row.username,
+        "nickname": row.nickname,
         "title": row.title,
         "bio": row.bio,
         "public_key": row.public_key,

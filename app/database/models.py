@@ -191,7 +191,7 @@ class ContactDrop(Base):
     id: Mapped[int] = mapped_column(BigPK, primary_key=True, autoincrement=True)
     recipient_id: Mapped[str] = mapped_column(String(36), index=True)
     sender_id: Mapped[str] = mapped_column(String(36))
-    username: Mapped[str] = mapped_column(String(50))
+    nickname: Mapped[str] = mapped_column(String(50))
     title: Mapped[str] = mapped_column(String(100))
     bio: Mapped[str] = mapped_column(String(500))
     public_key: Mapped[str] = mapped_column(String(128))
