@@ -51,7 +51,7 @@ async def save_contact_drop(
         .values(
             recipient_id=recipient_id,
             sender_id=sender_id,
-            nickname=contact_doc["username"],
+            nickname=contact_doc["nickname"],
             title=contact_doc["title"],
             bio=contact_doc["bio"],
             public_key=contact_doc["public_key"],
@@ -62,7 +62,7 @@ async def save_contact_drop(
         .on_conflict_do_update(
             index_elements=["recipient_id", "sender_id"],
             set_={
-                "nickname": contact_doc["username"],
+                "nickname": contact_doc["nickname"],
                 "title": contact_doc["title"],
                 "bio": contact_doc["bio"],
                 "public_key": contact_doc["public_key"],
