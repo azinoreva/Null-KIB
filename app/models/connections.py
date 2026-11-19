@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.models import ContactDrop
+from app.utility.config import settings
 
 
 def _expiry(expires_in: int) -> int:
@@ -13,12 +14,18 @@ def _expiry(expires_in: int) -> int:
 
 def _drop_to_doc(row: ContactDrop) -> dict:
     return {
+        # The client has always read the sender id as `contact_id`; keep both
+        # names so released builds and newer ones can parse the same card.
+        "contact_id": row.sender_id,
+        "sender_id": row.sender_id,
+        # The sender needs a server to route the reply card back through this
+        # drop came from. The drop lives on this server, so that is us.
+        "servers": [{"server_id": settings.server_id}],
         "nickname": row.nickname,
         "title": row.title,
         "bio": row.bio,
         "public_key": row.public_key,
         "avatar": row.avatar,
-        "sender_id": row.sender_id,
         "date_created": row.date_created,
     }
 
