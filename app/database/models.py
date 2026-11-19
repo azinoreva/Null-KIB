@@ -19,6 +19,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+
 # PostgreSQL-only deployment uses BIGINT primary keys.
 BigPK = BigInteger
 
