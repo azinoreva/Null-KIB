@@ -19,8 +19,15 @@ router = APIRouter(tags=["connections"])
 
 class Contact(BaseModel):
     """A contact to send to another user."""
-    username: str = Field(..., description="The name of the contact", max_length=50)
+    username: Optional[str] = Field(None, description="The name of the contact (aka nickname)", max_length=50)
+    nickname: Optional[str] = Field(None, description="The nickname of the contact, alternative to username", max_length=50)
     title: str = Field(..., description="The title of the contact", max_length=100)
+    
+    @model_validator(mode="after")
+    def check_username_or_nickname(self) -> "Contact":
+        if not self.username and not self.nickname:
+            raise ValueError("Either 'username' or 'nickname' must be provided")
+        return self
     bio: str = Field(..., description="The bio of the contact", max_length=500)
     public_key: str = Field(..., description="The Ed25519 identity public key of the contact", max_length=128)
     avatar: Optional[str] = Field(None, description="The avatar of the contact", max_length=1000)
@@ -54,7 +61,7 @@ async def drop_contact(
         )
 
     contact_data = {
-        "username": payload.contact.username,
+        "username": payload.contact.username or payload.contact.nickname,
         "title": payload.contact.title,
         "bio": payload.contact.bio,
         "public_key": payload.contact.public_key,
