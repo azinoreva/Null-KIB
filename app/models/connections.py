@@ -82,25 +82,17 @@ async def save_contact_drop(
     await db.commit()
 
 
-async def pop_contact_drops(db: AsyncSession, recipient_id: str) -> list[dict]:
-    """Return the recipient's live contacts and clear the inbox atomically.
-
-    The read and the clear are one DELETE ... RETURNING statement: a second
-    concurrent pop blocks on the deleted rows' locks, then finds nothing, so
-    a contact is delivered exactly once even with racing requests. Expired
-    rows are not returned (the sweeper reclaims them).
-    """
+async def get_contact_drops(db: AsyncSession, recipient_id: str) -> list[dict]:
+    """Return live drops without consuming them; clients deduplicate locally."""
     result = await db.execute(
-        delete(ContactDrop)
+        select(ContactDrop)
         .where(
             ContactDrop.recipient_id == recipient_id,
             ContactDrop.expires_at > int(time.time()),
         )
-        .returning(ContactDrop)
+        .order_by(ContactDrop.id)
     )
-    # RETURNING has no ORDER BY; restore oldest-first delivery explicitly.
-    rows = sorted(result.scalars().all(), key=lambda row: row.id)
-    await db.commit()
+    rows = result.scalars().all()
     return [_drop_to_doc(row) for row in rows]
 
 

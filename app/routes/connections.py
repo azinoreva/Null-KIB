@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.db import get_db
 from app.models.connections import (
     save_contact_drop,
-    pop_contact_drops,
+    get_contact_drops,
 )
 from app.utility.auth import require_jwe_auth
 
@@ -80,10 +80,10 @@ async def check_contact(
 ):
     """Check the caller's inbox for any contacts left for them.
 
-    If anything is found, it's returned and the inbox is cleared in the
-    same step (so a contact is delivered exactly once).
+    Contacts remain in the server inbox until expiry, so clients can safely
+    re-check and deduplicate against their local saved and pending contacts.
     """
     recipient_id = user["sub"]
 
-    contacts = await pop_contact_drops(db, recipient_id)
+    contacts = await get_contact_drops(db, recipient_id)
     return {"contacts": contacts}
