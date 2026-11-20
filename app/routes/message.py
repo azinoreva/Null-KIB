@@ -8,6 +8,7 @@ from app.database.db import get_db
 from app.database.message_store import ack_messages, fetch_messages, store_message
 from app.models.messages import Message, MessageEmit
 from app.utility.auth import require_jwe_auth
+from app.utility.config import settings
 
 DB_MESSAGE_TTL_SECONDS = 60 * 60 * 24 * 7
 
@@ -31,7 +32,7 @@ async def send_message(
         messageId=message.messageId,
         message=message.message,
         timestamp=now,
-        serverId=message.serverId,
+        serverId=settings.server_id,
     )
     await store_message(
         db,

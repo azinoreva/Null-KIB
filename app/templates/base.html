@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070b08">
+  <title>{% block title %}NULL Console{% endblock %} · NULL</title>
+  <link rel="stylesheet" href="/console/static/console.css">
+  <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.11/dist/htmx.min.js" integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg" crossorigin="anonymous" defer></script>
+  <script src="/console/static/console.js" defer></script>
+</head>
+<body hx-boost="true">
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/console" aria-label="NULL Console home">
+        <span class="brand-mark">N</span>
+        <span><strong>NULL</strong><small>SERVER CONSOLE</small></span>
+      </a>
+      <div class="side-label">OPERATIONS</div>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a class="nav-link {% if active == 'dashboard' %}active{% endif %}" href="/console"><span class="nav-icon">◫</span>Overview</a>
+        <a class="nav-link {% if active == 'reports' %}active{% endif %}" href="/console/reports"><span class="nav-icon">⚑</span>Reports</a>
+        <a class="nav-link {% if active == 'bans' %}active{% endif %}" href="/console/bans"><span class="nav-icon">⊘</span>Bans</a>
+        <a class="nav-link {% if active == 'invites' %}active{% endif %}" href="/console/invites"><span class="nav-icon">⌁</span>Invite pins</a>
+        <a class="nav-link {% if active == 'publish' %}active{% endif %}" href="/console/publish"><span class="nav-icon">↗</span>Server post</a>
+      </nav>
+      <div class="sidebar-foot">
+        <span class="online-dot"></span><span>SERVER ONLINE</span>
+      </div>
+    </aside>
+    <main class="main-column">
+      <header class="topbar">
+        <div class="mobile-brand"><span class="brand-mark">N</span><strong>NULL <em>CONSOLE</em></strong></div>
+        <div class="topbar-right">
+          {% if admin %}<span class="operator-pill"><span class="online-dot"></span>{{ admin.sub }}</span>
+          <form action="/console/logout" method="post" class="logout-form">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button class="quiet-button" type="submit" aria-label="Sign out">Sign out <span aria-hidden="true">↗</span></button>
+          </form>{% endif %}
+        </div>
+      </header>
+      <section id="page-body" class="page-body" hx-boost="true">
+        {% block content %}{% endblock %}
+      </section>
+    </main>
+  </div>
+  <nav class="mobile-nav" aria-label="Mobile navigation">
+    <a class="{% if active == 'dashboard' %}active{% endif %}" href="/console"><span>◫</span>Home</a>
+    <a class="{% if active == 'reports' %}active{% endif %}" href="/console/reports"><span>⚑</span>Reports</a>
+    <a class="{% if active == 'bans' %}active{% endif %}" href="/console/bans"><span>⊘</span>Bans</a>
+    <a class="{% if active == 'invites' %}active{% endif %}" href="/console/invites"><span>⌁</span>Invites</a>
+    <a class="{% if active == 'publish' %}active{% endif %}" href="/console/publish"><span>↗</span>Post</a>
+  </nav>
+</body>
+</html>

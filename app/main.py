@@ -1,4 +1,4 @@
-import asyncio, re, time
+import asyncio, os, re, time
 from contextlib import asynccontextmanager
 from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
@@ -8,6 +8,7 @@ import redis.asyncio as aioredis
 
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
+from starlette.middleware.sessions import SessionMiddleware
 from starlette.types import ASGIApp, Scope, Receive, Send
 from pathlib import Path
 from app.log import logger, redact
@@ -22,6 +23,7 @@ from app.utility.bans import load_bans_into_redis
 from app.database.sweeper import stop_sweeper, start_sweeper, prune_orphan_comments
 from app.routes.media import start_media_worker, stop_media_worker
 from app.utility.update_feed_cache import update_feed_cache
+from app.operator_console import router as operator_console_router, mount_static as mount_console_static, session_signing_key
 
 
 class CustomTimeoutException(Exception):
@@ -320,6 +322,16 @@ def create_app() -> FastAPI:
     )
 
     app.add_middleware(
+        SessionMiddleware,
+        secret_key=session_signing_key(),
+        session_cookie="null_admin_session",
+        max_age=24 * 60 * 60,
+        path="/console",
+        same_site="strict",
+        https_only=os.getenv("ADMIN_COOKIE_HTTPS_ONLY", "true").lower() != "false",
+    )
+
+    app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=True,
@@ -338,6 +350,8 @@ def create_app() -> FastAPI:
     app.add_middleware(BodySizeLimiter, max_size=20_000, timeout=5)
 
     app.include_router(api_router)
+    mount_console_static(app)
+    app.include_router(operator_console_router)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):

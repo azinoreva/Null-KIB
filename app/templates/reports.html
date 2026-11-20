@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Reports{% endblock %}
+{% block content %}
+<div class="page-heading"><div><div class="eyebrow">SAFETY OPERATIONS</div><h1>Reported posts</h1><p class="muted">Review reports and remove posts that break your server rules.</p></div><span class="count-chip">{{ reports|length }} reports</span></div>
+{% if reports %}<div class="report-list">{% for item in reports %}<article class="report-card">
+  <div class="report-top"><span class="report-tag">{{ item.category|replace('_',' ')|title }}</span><span class="report-id">POST {{ item.update_id[:8] }}</span></div>
+  <blockquote>{{ item.post.text }}</blockquote>
+  <div class="report-meta"><span>By <strong>{{ item.post.nickname or 'Unknown' }}</strong></span><span>Reported by <code>{{ item.reported_by }}</code></span>{% if item.post.media %}<span class="media-tag">MEDIA ATTACHED</span>{% endif %}</div>
+  {% if item.report %}<div class="report-reason"><span>REPORT NOTE</span><p>{{ item.report }}</p></div>{% endif %}
+  <div class="report-actions"><span class="muted">Author ID: <code>{{ item.post.user_id }}</code></span><form action="/console/reports/{{ item.update_id }}/remove" method="post" onsubmit="return confirm('Remove this post and its reports?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button button-danger" type="submit">Remove post</button></form></div>
+</article>{% endfor %}</div>{% else %}<div class="empty-panel"><div class="empty-symbol">✓</div><h2>All clear</h2><p>No reported posts need review right now.</p></div>{% endif %}
+{% endblock %}

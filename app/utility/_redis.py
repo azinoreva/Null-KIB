@@ -23,7 +23,9 @@ async def init_redis(redis_url: Optional[str] = None) -> aioredis.Redis:
                                     socket_timeout=60.0,       # Must be longer than SSE_BLOCK_MS
                                     socket_connect_timeout=5.0,
                                     socket_keepalive=True,
-                                    health_check_interval=10.0,)
+                                    health_check_interval=10.0,
+                                    max_connections=10,        # Cap per-worker connections so the single pool can't exhaust Redis maxclients
+                                    )
 
     try:
         await redis_client.ping()
