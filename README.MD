@@ -628,6 +628,8 @@ longer exists. Deletion is rate-limited like posting (§13.2).
 | `GET /api/check_comments/{update_id}` | Reads comments from LMDB, oldest first. CDN cache lifetime: 120 seconds. |
 | `POST /api/delete_comment` | Body: `{update_id, comment_id}`. Only the comment's author may delete it. |
 | `GET /api/notifications` | Atomically returns and clears the authenticated user's Redis notification list. |
+| `POST /api/presence` | Marks the authenticated user as present. The LMDB lease is refreshed on every call and expires after `PRESENCE_CACHE_TTL_SECONDS` (default 5 minutes). |
+| `GET /api/presence/online?user_ids=...` | Returns `{"online": [...]}`: the subset of the listed `user_ids` that currently have a valid presence lease. |
 
 Body: `{ "update_id", "reply_to"?, "at_user"?, "nickname"?, "avatar"?, "media", "text" }`.
 `media` is only the flag. `avatar`, when present, is the sender's avatar spec or URL

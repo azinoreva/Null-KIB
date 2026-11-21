@@ -23,6 +23,7 @@ from app.utility.bans import load_bans_into_redis
 from app.database.sweeper import stop_sweeper, start_sweeper, prune_orphan_comments
 from app.routes.media import start_media_worker, stop_media_worker
 from app.utility.update_feed_cache import update_feed_cache
+from app.utility.presence_cache import presence_cache
 from app.operator_console import router as operator_console_router, mount_static as mount_console_static, session_signing_key
 
 
@@ -308,6 +309,7 @@ async def lifespan(app: FastAPI):
     await stop_media_worker()
     await stop_sweeper()
     update_feed_cache.close()
+    presence_cache.close()
     await close_db()
     await close_redis()
     logger.info("Shutdown: Redis connection closed")
