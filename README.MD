@@ -796,7 +796,7 @@ Every response carries an `x-request-id` header (a supplied value is honoured on
 
 | Limit | Value | Result |
 |---|---|---|
-| Request body | 20,000 bytes | 413 |
+| Request body | 8,000 bytes | 413 |
 | Body read time | 5 s | 408 |
 | Content type (requests with a body) | `application/json` or `+json` | 415 |
 | Recipients per message | 1,000 | 422 |
@@ -894,6 +894,7 @@ Run `alembic upgrade head` as a **deploy step before** starting the new version.
 ### Production checklist
 
 - [ ] All secrets generated fresh; `.env` not in version control
+- [ ] **Only one instance is supported** – this service has no horizontal scaling
 - [ ] `SERVER_ID` set to a unique value
 - [ ] `DATABASE_URL` points at PostgreSQL and migrations are applied
 - [ ] CORS origins restricted ([gaps](#18-security-notes-and-known-gaps))

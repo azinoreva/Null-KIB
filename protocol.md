@@ -577,8 +577,8 @@ Routes (admin token): `POST /api/admin/invite-pin {kind, pin?, expires_in? (60..
 
 | Limit | Value | Result |
 |---|---|---|
-| JSON body, general | 20,000 bytes | 413 `Request too large` |
-| JSON body, `…/message` | 2,000,000 bytes | 413 |
+| JSON body, general | 8,000 bytes | 413 `Request too large` |
+| JSON body | 8,000 bytes | 413 |
 | Body read time | 5 s | 408 |
 | Recipients per message | 1,000 | 422 |
 | Ack body | 100 ids | 422 |
