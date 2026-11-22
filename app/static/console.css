@@ -886,6 +886,84 @@ h2 {
     height: 17px
 }
 
+/* --- publish page: grouped categories picker + search --- */
+.category-groups {
+    display: grid;
+    gap: 10px
+}
+
+.group-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px
+}
+
+.group-chip {
+    padding: 7px 13px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: #0d1311;
+    color: #9eada1;
+    cursor: pointer;
+    transition: border-color .14s, color .14s
+}
+
+.group-chip:hover {
+    border-color: var(--green-d);
+    color: #cbd6cd
+}
+
+.group-chip[aria-expanded="true"] {
+    border-color: var(--green);
+    color: var(--green)
+}
+
+.group-chip.ellipsis {
+    font-size: 16px;
+    line-height: 1
+}
+
+.search-group {
+    display: flex;
+    align-items: center;
+    gap: 4px
+}
+
+.search-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    cursor: pointer
+}
+
+.search-button:hover {
+    border-color: var(--green-d)
+}
+
+.search-box {
+    display: flex;
+    align-items: center
+}
+
+.search-box input {
+    width: 140px
+}
+
+.category-list {
+    display: none
+}
+
+.check-chip.filtered-out {
+    display: none !important
+}
+
 .success-panel {
     margin: 35px auto;
     max-width: 700px;
