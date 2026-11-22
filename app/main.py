@@ -167,6 +167,13 @@ class EnforceJSONMiddleware:
 
         request = Request(scope, receive=receive)
 
+        # The server-rendered admin console (/console/*) submits
+        # application/x-www-form-urlencoded forms, not JSON, so those
+        # routes are exempt from the JSON-only requirement.
+        if request.url.path.startswith("/console/"):
+            await self.app(scope, receive, send)
+            return
+
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             content_length = request.headers.get("content-length")
             transfer_encoding = request.headers.get("transfer-encoding", "")
@@ -213,7 +220,7 @@ class BodySizeLimiter:
     a second response and blow up ASGI's response-start invariant.
     """
 
-    def __init__(self, app: ASGIApp, max_size=20_000, timeout=5):
+    def __init__(self, app: ASGIApp, max_size=8_000, timeout=5):
         self.app = app
         self.max_size = max_size
         self.timeout = timeout
@@ -225,7 +232,7 @@ class BodySizeLimiter:
 
         total_size = 0
 
-        max_size = 2_000_000 if scope["path"].rstrip("/").endswith("/message") else self.max_size
+        max_size = self.max_size
         body_done = False
 
         async def limited_receive():
@@ -349,7 +356,7 @@ def create_app() -> FastAPI:
         rules_map=rules
     )
     app.add_middleware(EnforceJSONMiddleware)
-    app.add_middleware(BodySizeLimiter, max_size=20_000, timeout=5)
+    app.add_middleware(BodySizeLimiter, max_size=8_000, timeout=5)
 
     app.include_router(api_router)
     mount_console_static(app)
