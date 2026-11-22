@@ -80,7 +80,6 @@ async def save_contact_drop(
         )
     )
     await db.commit()
-    print("saved to database")
 
 
 async def get_contact_drops(db: AsyncSession, recipient_id: str) -> list[dict]:
@@ -93,7 +92,6 @@ async def get_contact_drops(db: AsyncSession, recipient_id: str) -> list[dict]:
         .order_by(ContactDrop.id)
     )
     rows = result.scalars().all()
-    print(rows)
     return [_drop_to_doc(row) for row in rows]
 
 

@@ -104,5 +104,5 @@ rules = {
     "/api/admin/invite-pin-revoke":                         "10-1_30-5_60-15",
 
     # Prescence check
-    "/api/presence/online":                                  "1-5_3-10_4_15"
+    "/api/presence/online":                                  "1-5_3-10"
 }

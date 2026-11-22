@@ -577,8 +577,7 @@ Routes (admin token): `POST /api/admin/invite-pin {kind, pin?, expires_in? (60..
 
 | Limit | Value | Result |
 |---|---|---|
-| JSON body, general | 8,000 bytes | 413 `Request too large` |
-| JSON body | 8,000 bytes | 413 |
+| JSON body, all routes | 8,000 bytes | 413 `Request too large` |
 | Body read time | 5 s | 408 |
 | Recipients per message | 1,000 | 422 |
 | Ack body | 100 ids | 422 |
@@ -673,7 +672,7 @@ A server is **conformant** if it satisfies every MUST in this document. A confor
 **Messaging**
 - Download is idempotent; rows survive until acked, and an ack removes them for that recipient only.
 - Duplicate `(recipient, sender, messageId)` adds no rows; a second sender reusing a `messageId` cannot overwrite the first sender's row.
-- A message larger than 20 KB but under 2 MB is accepted on `/message`.
+- A body over the 8 KB transport limit is rejected with 413 on `/message`, the same as on every other route.
 - Backlog flush then live push; reconnect replays unacked messages.
 - Second connection displaces the first with close 1013.
 
@@ -706,7 +705,7 @@ These are places where the two implementations differ, or where both are incompl
 | **D9** | Invite pin hash. Unsalted SHA-256 of an 8-character alphanumeric is brute-forceable from a database dump. | `HMAC-SHA256(server_secret, pin)`, same 64-hex column. Consume single-use pins after the challenge succeeds, not at entry. |
 | **D10** | Single logical node. In-memory presence, limits and local pub/sub mean two processes behave as two servers. | State this explicitly, or move cross-node signalling to the database (`LISTEN/NOTIFY`). |
 | **D11** | `ANNOTATIONS` environment flag semantics. Python treats any non-empty string, including `"0"` and `"off"`, as true. | Parse as a boolean in both. |
-| **D12** | Message `message` field limit. The model allows 1,000,000,000 characters; the README says 10,000; the transport allows 2,000,000 bytes. | Treat the transport limit as the real limit and document it as such. |
+| **D12** | Message `message` field limit. The model allows 1,000,000,000 characters; the README says 10,000; the transport allows 8,000 bytes. | Treat the transport limit as the real limit and document it as such. |
 
 ---
 

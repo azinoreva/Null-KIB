@@ -805,7 +805,7 @@ Every response carries an `x-request-id` header (a supplied value is honoured on
 | Live stream per user | ≈ 1,000 entries | trimmed |
 | User WebSocket | 1 per user, `WEBSOCKET_MAX_CONNECTIONS` total; new sockets displace the oldest | 1013 |
 
-The global 20,000-byte cap applies to **every** HTTP body, including media routes.
+The global 8,000-byte cap applies to **every** HTTP body, including media routes.
 
 ### 13.2 Staged rate limits
 
@@ -992,4 +992,4 @@ production.
 
 ---
 
-*No license is declared in this repository. Add one before distributing the project.*
+*Licensed for personal, private-server use only. See [LICENSE](LICENSE).*

@@ -136,8 +136,6 @@ class RateLimitMiddleware:
                     request.state.user_id = sub
             allowed, stage = await self.limiter.hit(rule, request, path)
             if not allowed:
-                delay = min((stage + 1) * 1.5, 6)
-                await asyncio.sleep(delay)
                 response = JSONResponse(
                     status_code=429,
                     content={"detail": "Too many requests"}

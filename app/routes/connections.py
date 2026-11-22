@@ -53,7 +53,6 @@ async def drop_contact(
     can retrieve it via /check_contact.
     """
     sender_id = user["sub"]
-    print(sender_id)
 
     if payload.recipient_id == sender_id:
         raise HTTPException(
@@ -68,11 +67,8 @@ async def drop_contact(
         "public_key": payload.public_key,
         "avatar": payload.avatar,
     }
-    print(contact_data)
-    print(payload.recipient_id)
-    saved  = await save_contact_drop(db, payload.recipient_id, sender_id, contact_data, 30*24*3600)
-    if saved:
-        print("successfully saved")
+    await save_contact_drop(db, payload.recipient_id, sender_id, contact_data, 30*24*3600)
+
     return {"message": "Contact dropped successfully"}
 
 
