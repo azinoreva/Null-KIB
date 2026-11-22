@@ -25,8 +25,6 @@ class Settings:
     upload_private_key: str = os.getenv("UPLOAD_PRIVATE_KEY", "")
 
     signing_key: str = os.getenv("AUTHORITY_PRIVATE_KEY", "")
-    annotator_id: str = os.getenv("ANOTATOR_ID")
-    annotator_password: str = os.getenv("ANOTATOR_PASSWORD")
 
     hours_media_types: list[str] = field(default_factory=get_hours_media_types)
 

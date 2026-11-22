@@ -1,10 +1,41 @@
 {% extends "base.html" %}
 {% block title %}Bans{% endblock %}
 {% block content %}
-<div class="page-heading"><div><div class="eyebrow">ACCESS CONTROL</div><h1>Account bans</h1><p class="muted">Bans are synchronized to the server's authentication checks.</p></div><span class="count-chip">{{ bans|length }} active</span></div>
-<section class="panel form-panel"><div class="panel-heading"><div><div class="eyebrow">NEW ACTION</div><h2>Ban an account</h2></div><span class="panel-glyph">⊘</span></div>
-  <form action="/console/bans" method="post" class="form-grid"><input type="hidden" name="csrf" value="{{ csrf }}"><label class="field-wide">Account ID<input name="user_id" maxlength="36" placeholder="Paste account ID" required></label><label class="field-wide">Reason <span class="optional">optional</span><input name="reason" maxlength="200" placeholder="Brief internal reason"></label><div class="field-wide form-footer"><p class="muted">The account will be refused access on its next authentication check.</p><button class="button button-danger" type="submit">Ban account</button></div></form>
+<div class="page-heading">
+  <div>
+    <div class="eyebrow">ACCESS CONTROL</div>
+    <h1>Account bans</h1>
+    <p class="muted">Bans are synchronized to the server's authentication checks.</p>
+  </div><span class="count-chip">{{ bans|length }} active</span>
+</div>
+<section class="panel form-panel">
+  <div class="panel-heading">
+    <div>
+      <div class="eyebrow">NEW ACTION</div>
+      <h2>Ban an account</h2>
+    </div><span class="panel-glyph">⊘</span>
+  </div>
+  <form action="/console/bans" method="post" class="form-grid"><input type="hidden" name="csrf"
+      value="{{ csrf }}"><label class="field-wide">Account ID<input name="user_id" maxlength="36"
+        placeholder="Paste account ID" required></label><label class="field-wide">Reason <span
+        class="optional">optional</span><input name="reason" maxlength="200"
+        placeholder="Brief internal reason"></label>
+    <div class="field-wide form-footer">
+      <p class="muted">The account will be refused access on its next authentication check.</p><button
+        class="button button-danger" type="submit">Ban account</button>
+    </div>
+  </form>
 </section>
 <div class="section-label">CURRENT BANS <span>{{ bans|length }} RECORDS</span></div>
-{% if bans %}<div class="table-panel"><div class="ban-list">{% for ban in bans %}<article class="ban-row"><span class="ban-mark">⊘</span><div class="ban-main"><code>{{ ban.user_id }}</code><small>{{ ban.reason or 'No reason provided' }}</small></div><div class="ban-by"><span>ISSUED BY</span><small>{{ ban.banned_by }}</small></div><form action="/console/bans/{{ ban.user_id }}/remove" method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button button-quiet" type="submit">Unban</button></form></article>{% endfor %}</div></div>{% else %}<div class="empty-panel compact"><h2>No active bans</h2><p>Accounts you ban will appear here.</p></div>{% endif %}
+{% if bans %}<div class="table-panel">
+  <div class="ban-list">{% for ban in bans %}<article class="ban-row"><span class="ban-mark">⊘</span>
+      <div class="ban-main"><code>{{ ban.user_id }}</code><small>{{ ban.reason or 'No reason provided' }}</small></div>
+      <div class="ban-by"><span>ISSUED BY</span><small>{{ ban.banned_by }}</small></div>
+      <form action="/console/bans/{{ ban.user_id }}/remove" method="post"><input type="hidden" name="csrf"
+          value="{{ csrf }}"><button class="button button-quiet" type="submit">Unban</button></form>
+    </article>{% endfor %}</div>
+</div>{% else %}<div class="empty-panel compact">
+  <h2>No active bans</h2>
+  <p>Accounts you ban will appear here.</p>
+</div>{% endif %}
 {% endblock %}

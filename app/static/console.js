@@ -14,4 +14,18 @@ document.addEventListener('click', (event) => {
       window.setTimeout(() => { copyTarget.textContent = previous; }, 1400);
     });
   }
+
+  const toggleTarget = event.target.closest('[data-toggle-password]');
+  if (toggleTarget) {
+    const input = document.getElementById(toggleTarget.dataset.togglePassword);
+    if (input) {
+      input.type = input.type === 'password' ? 'text' : 'password';
+      const show = toggleTarget.querySelector('.eye-icon-on');
+      const hide = toggleTarget.querySelector('.eye-icon-off');
+      if (show && hide) {
+        show.style.display = input.type === 'password' ? 'block' : 'none';
+        hide.style.display = input.type === 'password' ? 'none' : 'block';
+      }
+    }
+  }
 });

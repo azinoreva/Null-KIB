@@ -1,6 +1,31 @@
 {% extends "base.html" %}
 {% block title %}Server post{% endblock %}
 {% block content %}
-<div class="page-heading"><div><div class="eyebrow">SERVER ANNOUNCEMENT</div><h1>Publish an update</h1><p class="muted">This post will appear as the server owner.</p></div></div>
-<section class="panel publish-panel"><form action="/console/publish" method="post" class="stack-form"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Display name<input name="nickname" maxlength="15" value="NULL" required></label><label>Message<textarea name="text" maxlength="10000" rows="7" placeholder="Write a server announcement…" required></textarea><small class="field-hint">Updates are public to server members.</small></label><div class="category-pick"><div class="eyebrow">CATEGORIES</div><div class="category-chips">{% for category in categories %}<label class="check-chip"><input type="checkbox" name="categories" value="{{ category.value }}"><span>{{ category.value.replace('_',' ')|title }}</span></label>{% endfor %}</div></div><label>Hashtags <span class="optional">optional · comma separated</span><input name="hashtag" maxlength="300" placeholder="updates, null"></label><label class="check-line"><input type="checkbox" name="media" value="true"><span>This update includes media</span></label><div class="form-footer"><p class="muted">Your post will be live immediately.</p><button class="button button-primary" type="submit">Publish update <span>↗</span></button></div></form></section>
+<div class="page-heading">
+    <div>
+        <div class="eyebrow">SERVER ANNOUNCEMENT</div>
+        <h1>Publish an update</h1>
+        <p class="muted">This post will appear as the server owner.</p>
+    </div>
+</div>
+<section class="panel publish-panel">
+    <form action="/console/publish" method="post" class="stack-form"><input type="hidden" name="csrf"
+            value="{{ csrf }}"><label>Display name<input name="nickname" maxlength="15" value="NULL"
+                required></label><label>Message<textarea name="text" maxlength="10000" rows="7"
+                placeholder="Write a server announcement…" required></textarea><small class="field-hint">Updates are
+                public to server members.</small></label>
+        <div class="category-pick">
+            <div class="eyebrow">CATEGORIES</div>
+            <div class="category-chips">{% for category in categories %}<label class="check-chip"><input type="checkbox"
+                        name="categories" value="{{ category.value }}"><span>{{ category.value.replace('_',' ')|title
+                        }}</span></label>{% endfor %}</div>
+        </div><label>Hashtags <span class="optional">optional · comma separated</span><input name="hashtag"
+                maxlength="300" placeholder="updates, null"></label><label class="check-line"><input type="checkbox"
+                name="media" value="true"><span>This update includes media</span></label>
+        <div class="form-footer">
+            <p class="muted">Your post will be live immediately.</p><button class="button button-primary"
+                type="submit">Publish update <span>↗</span></button>
+        </div>
+    </form>
+</section>
 {% endblock %}

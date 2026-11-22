@@ -1,5 +1,44 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#070b08"><title>Operator sign in · NULL</title><link rel="stylesheet" href="/console/static/console.css"></head>
-<body><main class="login-wrap"><section class="login-card"><div class="login-emblem">N</div><div class="eyebrow">NULL NETWORK · ADMIN ACCESS</div><h1>Sign in to<br><span>your server.</span></h1><p class="muted">Operator credentials are verified by this server. Your session is private to this browser.</p>
-{% if error %}<div class="alert alert-error" role="alert">{{ error }}</div>{% endif %}
-<form action="/console/login" method="post" class="stack-form"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Username<input name="username" autocomplete="username" maxlength="64" required autofocus></label><label>Password<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label><button class="button button-primary button-wide" type="submit">Open console <span>→</span></button></form><div class="secure-note"><span>●</span> ADMIN-ONLY · SESSION PROTECTED</div></section></main></body></html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#070b08">
+    <title>Operator sign in · NULL</title>
+    <link rel="stylesheet" href="/console/static/console.css">
+</head>
+
+<body>
+    <main class="login-wrap">
+        <section class="login-card">
+            <div class="login-emblem">N</div>
+            <div class="eyebrow">NULL NETWORK · ADMIN ACCESS</div>
+            <h1>Sign in to<br><span>your server.</span></h1>
+            <p class="muted">Operator credentials are verified by this server. Your session is private to this browser.
+            </p>
+            {% if error %}<div class="alert alert-error" role="alert">{{ error }}</div>{% endif %}
+            <form action="/console/login" method="post" class="stack-form"><input type="hidden" name="csrf"
+                    value="{{ csrf }}"><label>Username<input name="username" autocomplete="username" maxlength="64"
+                        required autofocus></label><label>Password<div class="password-field"><input id="password" name="password" type="password"
+                        autocomplete="current-password" maxlength="128" required><button
+                        type="button" class="eye-toggle" id="toggle-visibility" data-toggle-password="password"
+                        aria-label="Show or hide password"><span class="eye-icon-on"><svg
+                                viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M12 5c3.5 0 6.5 2.5 8 6-1.5 3.5-4.5 6-8 6s-7-2.5-8.5-6c1.5-3.5 4.5-6 8.5-6z"/>
+                                <circle cx="12" cy="12" r="3.2"/>
+                            </svg></span><span class="eye-icon-off" style="display:none"><svg
+                                viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7zM2 12l20-8M2 12l20 8"/>
+                                <circle cx="12" cy="12" r="3.2"/>
+                            </svg></span></button></div></label><button
+                    class="button button-primary button-wide" type="submit">Open console <span>→</span></button></form>
+            <div class="secure-note"><span>●</span> ADMIN-ONLY · SESSION PROTECTED</div>
+        </section>
+    </main>
+    <script src="/console/static/console.js"></script>
+</body>
+
+</html>

@@ -1,4 +1,4 @@
-# Null KIB Backend
+﻿# Null KIB Backend
 
 An asynchronous Python backend for a **messaging and public-updates service**.
 It exposes a FastAPI application to browser and mobile clients over HTTP, WebSockets and
@@ -992,4 +992,4 @@ production.
 
 ---
 
-*Licensed for personal, private-server use only. See [LICENSE](LICENSE).*
+*Licensed for personal, private-server use only. See [LICENSE.md](LICENSE.md).*
