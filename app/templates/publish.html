@@ -19,14 +19,14 @@
                     <textarea id="composer-text" name="text" maxlength="10000" rows="7"
                         placeholder="Write a server announcement…"></textarea>
                     <div class="composer-actions">
-                        <button type="button" class="composer-attach" data-attach="image" aria-label="Attach image">
-                            <span class="material-symbols-outlined">image_outlined</span>
+                        <button type="button" class="composer-attach" data-attach="image" aria-label="Attach image" title="Image">
+                            <span class="material-symbols-outlined">image</span>
                         </button>
-                        <button type="button" class="composer-attach" data-attach="video" aria-label="Attach video">
-                            <span class="material-symbols-outlined">videocam_outlined</span>
+                        <button type="button" class="composer-attach" data-attach="video" aria-label="Attach video" title="Video">
+                            <span class="material-symbols-outlined">videocam</span>
                         </button>
-                        <button type="button" class="composer-attach" data-attach="audio" aria-label="Attach audio">
-                            <span class="material-symbols-outlined">audiotrack_outlined</span>
+                        <button type="button" class="composer-attach" data-attach="audio" aria-label="Attach audio" title="Audio">
+                            <span class="material-symbols-outlined">audiotrack</span>
                         </button>
                     </div>
                 </div>
@@ -34,18 +34,8 @@
             </label>
             <div class="media-previews" id="media-previews"></div>
         </div>
-        <div class="categories-search">
-            <input type="search" id="category-search" name="category_search" placeholder="Search categories…" aria-label="Search categories">
-            <div class="category-dropdown" id="category-dropdown" hidden>
-                {% for category in categories %}
-                <label class="category-dropdown-item"><input type="checkbox" name="categories" value="{{ category.value }}"><span>{{ category.value.replace('_',' ')|title }}</span></label>
-                {% endfor %}
-            </div>
-            <div class="selected-categories" id="selected-categories"></div>
-        </div>
         <div class="publish-snack" id="publish-snack" hidden></div>
         <label>Hashtags <span class="optional">optional · comma separated</span><input name="hashtag" maxlength="300" placeholder="updates, null"></label>
-        <label>Link <span class="optional">optional</span><input name="link" type="url" maxlength="2000" placeholder="https://example.com"></label>
         <div class="form-footer">
             <p class="muted">Your post will be live immediately.</p><button class="button button-primary" type="submit">Publish update <span>↗</span></button>
         </div>

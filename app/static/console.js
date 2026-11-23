@@ -125,11 +125,19 @@ document.addEventListener('click', (event) => {
     row.appendChild(mediaEl);
     previewBox.appendChild(row);
     attached.push({ kind, marker });
+    insertMarker(marker);
     updateMediaFlag();
   }
 
   function updateMediaFlag() {
     if (mediaFlag) mediaFlag.value = attached.length ? 'true' : 'false';
+  }
+
+  function insertMarker(marker) {
+    // Auto-fill the form: append the media marker into the text field.
+    const current = textEl.value.trim();
+    textEl.value = current ? current + '\n' + marker : marker;
+    textEl.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
   function finalText() {
@@ -154,60 +162,6 @@ document.addEventListener('click', (event) => {
 })();
 
 // -------------------------------------------------------------------------
-// Publish page: categories search dropdown (multiple selection)
+// Publish page: remove media attachment
 // -------------------------------------------------------------------------
-(function () {
-  const search = document.getElementById('category-search');
-  const dropdown = document.getElementById('category-dropdown');
-  const selectedRow = document.getElementById('selected-categories');
-  if (!search || !dropdown || !selectedRow) return;
-
-  const selected = new Set();
-
-  const labelFor = (v) => v.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-
-  function renderSelected() {
-    selectedRow.innerHTML = '';
-    for (const value of selected) {
-      const chip = document.createElement('span');
-      chip.className = 'selected-chip';
-      const lbl = document.createElement('span');
-      lbl.textContent = labelFor(value);
-      const x = document.createElement('button');
-      x.type = 'button';
-      x.className = 'selected-chip-remove';
-      x.textContent = '×';
-      x.title = 'Remove from categories';
-      x.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        selected.delete(value);
-        renderSelected();
-        renderDropdown();
-      });
-      chip.append(lbl, x);
-      selectedRow.appendChild(chip);
-    }
-  }
-
-  function renderDropdown() {
-    const q = search.value.trim().toLowerCase();
-    dropdown.hidden = q === '';
-    for (const el of Array.from(dropdown.children)) {
-      const input = el.querySelector('input');
-      const label = el.querySelector('span') ? el.textContent : '';
-      const value = input ? input.value : '';
-      const match = !q || label.toLowerCase().includes(q) || value.toLowerCase().includes(q);
-      el.style.display = match ? '' : 'none';
-      if (input) input.checked = selected.has(value);
-    }
-  }
-
-  dropdown.addEventListener('change', (e) => {
-    const cb = e.target;
-    if (cb.checked) selected.add(cb.value); else selected.delete(cb.value);
-    renderSelected();
-  });
-  search.addEventListener('input', renderDropdown);
-  search.addEventListener('focus', renderDropdown);
-  renderDropdown();
-})();
+// (Remove buttons are wired per-row in addAttachment.)

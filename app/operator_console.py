@@ -34,7 +34,7 @@ from app.routes.admin import (
     unban_account,
     updates_stats,
 )
-from app.routes.updates import delete_update
+from app.routes.updates import _load_feed, delete_update
 from app.utility._redis import get_redis_client
 from app.utility.auth import (
     issue_session,
@@ -43,6 +43,7 @@ from app.utility.auth import (
     rotate_refresh_token,
     verify_refresh_token,
 )
+from app.utility.update_feed_cache import FeedFilters
 
 
 router = APIRouter()
@@ -391,7 +392,7 @@ async def publish_page(request: Request):
     return _render(
         request,
         "publish.html",
-        {"admin": admin, "categories": list(Categories), "active": "publish"},
+        {"admin": admin, "active": "publish"},
     )
 
 
@@ -401,9 +402,7 @@ async def publish_update(
     nickname: str = Form(..., max_length=15),
     text: str = Form(..., max_length=10000),
     media: bool = Form(False),
-    categories: list[str] = Form([]),
     hashtag: str = Form("", max_length=300),
-    link: str = Form("", max_length=2000),
     csrf: str = Form(...),
     db: AsyncSession = Depends(get_db),
 ):
@@ -412,16 +411,27 @@ async def publish_update(
     if admin is None:
         return _redirect("/console/login", request)
     out_text = text.strip()
-    link_url = link.strip()
-    if link_url:
-        out_text = f"{out_text}\n{link_url}" if out_text else link_url
     out_text = out_text[:10000]
     payload = updatesModel(
         nickname=nickname.strip(),
         text=out_text,
         media=media,
-        categories=categories,
+        categories=[],
         hashtag=hashtag.strip() or None,
     )
     result = await admin_write_update(payload, admin=admin, db=db)
     return _render(request, "published.html", {"admin": admin, "result": result, "active": "publish"})
+
+
+@router.get("/console/updates", response_class=HTMLResponse)
+async def updates_page(request: Request, db: AsyncSession = Depends(get_db)):
+    admin, _ = await _admin_context(request)
+    if admin is None:
+        return _redirect("/console/login", request)
+    data, _, _ = await _load_feed(db, FeedFilters(), 0)
+    updates = data.get("updates", []) if isinstance(data, dict) else []
+    return _render(
+        request,
+        "updates.html",
+        {"admin": admin, "updates": updates, "active": "updates"},
+    )
