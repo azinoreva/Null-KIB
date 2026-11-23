@@ -165,3 +165,107 @@ document.addEventListener('click', (event) => {
 // Publish page: remove media attachment
 // -------------------------------------------------------------------------
 // (Remove buttons are wired per-row in addAttachment.)
+
+// -------------------------------------------------------------------------
+// Multiavatar rendering
+// -------------------------------------------------------------------------
+function renderMultiavatars(root) {
+  if (typeof multiavatar !== 'function') return;
+  (root || document).querySelectorAll('[data-avatar]').forEach((el) => {
+    if (el.dataset.rendered) return;
+    const seed = el.dataset.avatar || 'null';
+    try {
+      el.innerHTML = multiavatar(seed);
+      el.dataset.rendered = '1';
+    } catch (_) {}
+  });
+}
+
+// -------------------------------------------------------------------------
+// Post content rendering: media markers, URLs, hashtags (like NULL App)
+// -------------------------------------------------------------------------
+const _embedRe = /!\*([a-z]+)\[([^\]]+)\]\*!/gi;
+const _urlRe = /https?:\/\/[^\s<>"\]]+/g;
+const _hashRe = /#\w{1,20}/g;
+
+function _esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function _safeUrl(raw) {
+  const url = raw.replace(/[),.!?;:]+$/, '');
+  try { const u = new URL(url); return (u.protocol === 'http:' || u.protocol === 'https:') ? url : null; } catch (_) { return null; }
+}
+function _linkifyText(text) {
+  // Combine URL and hashtag matches; URLs take priority on overlap.
+  const matches = [];
+  for (const m of text.matchAll(_urlRe)) matches.push({s: m.index, e: m.index + m[0].length, t: m[0], k: 'url'});
+  for (const m of text.matchAll(_hashRe)) matches.push({s: m.index, e: m.index + m[0].length, t: m[0], k: 'tag'});
+  matches.sort((a, b) => a.s - b.s || (a.k === 'url' ? -1 : 1));
+  let out = '', cur = 0;
+  for (const m of matches) {
+    if (m.s < cur) continue;
+    if (m.s > cur) out += _esc(text.slice(cur, m.s));
+    if (m.k === 'url') {
+      const href = _safeUrl(m.t);
+      if (href) out += `<a class="post-link" href="${_esc(href)}" target="_blank" rel="noopener noreferrer">${_esc(href)}</a>${_esc(m.t.slice(href.length))}`;
+      else out += _esc(m.t);
+    } else {
+      out += `<span class="post-hashtag">${_esc(m.t)}</span>`;
+    }
+    cur = m.e;
+  }
+  if (cur < text.length) out += _esc(text.slice(cur));
+  return out;
+}
+function _renderMediaEmbed(kind, raw) {
+  const sep = raw.indexOf('|');
+  const mediaUrl = sep > 0 ? raw.slice(sep + 1) : raw;
+  const href = _safeUrl(mediaUrl);
+  if (!href) return null;
+  if (kind === 'image') return `<div class="post-embed"><img class="post-embed-image" src="${_esc(href)}" alt="Post image" loading="lazy"></div>`;
+  if (kind === 'video') return `<div class="post-embed"><video class="post-embed-video" src="${_esc(href)}" controls preload="metadata"></video></div>`;
+  if (kind === 'audio') return `<div class="post-embed"><audio class="post-embed-audio" src="${_esc(href)}" controls preload="metadata"></audio></div>`;
+  if (kind === 'youtube') return `<div class="post-embed"><a class="post-link" href="${_esc(href)}" target="_blank" rel="noopener noreferrer">${_esc(href)}</a></div>`;
+  if (kind === 'repost') return `<div class="post-embed post-embed-repost"><span class="post-repost-label">Repost</span></div>`;
+  return null;
+}
+function renderPostContent(root) {
+  (root || document).querySelectorAll('.post-content').forEach((el) => {
+    if (el.dataset.rendered) return;
+    const text = el.textContent || '';
+    _embedRe.lastIndex = 0;
+    const matches = [...text.matchAll(_embedRe)];
+    if (matches.length === 0) {
+      // No markers - still linkify URLs and hashtags
+      el.innerHTML = _linkifyText(text);
+      el.dataset.rendered = '1';
+      return;
+    }
+    let html = '';
+    let cursor = 0;
+    let hasMedia = false;
+    for (const m of matches) {
+      const before = text.slice(cursor, m.index).trim();
+      if (before) html += `<div class="post-text-block">${_linkifyText(before)}</div>`;
+      cursor = m.index + m[0].length;
+      const kind = m[1].toLowerCase();
+      const raw = m[2].trim();
+      const embed = _renderMediaEmbed(kind, raw);
+      if (embed) { html += embed; if (['image','video','audio','youtube'].includes(kind)) hasMedia = true; }
+    }
+    const tail = text.slice(cursor).trim();
+    if (tail) html += `<div class="post-text-block">${_linkifyText(tail)}</div>`;
+    if (html) el.innerHTML = html;
+    el.dataset.rendered = '1';
+    // Hide "Media attached" notice if we rendered embedded media
+    if (hasMedia) {
+      const notice = el.closest('.post-body')?.querySelector('.post-media-notice');
+      if (notice) notice.style.display = 'none';
+    }
+  });
+}
+
+function renderConsoleEnhancements(root) {
+  renderMultiavatars(root);
+  renderPostContent(root);
+}
+document.addEventListener('DOMContentLoaded', () => renderConsoleEnhancements());
+document.body.addEventListener('htmx:load', (e) => renderConsoleEnhancements(e.detail.elt));

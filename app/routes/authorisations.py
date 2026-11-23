@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database.db import get_db
 from app.utility._redis import get_redis_client
 from app.log import logger
-from app.utility.auth import issue_session, verify_passport
+from app.utility.auth import issue_session, verify_passport, verify_refresh_token, rotate_refresh_token
 from app.utility.bans import is_banned
 from app.utility.config import settings
 from app.utility.invite_pins import consume_pin
@@ -218,6 +218,31 @@ async def server_challenge(
         getattr(request.state, "request_id", "unknown"),
     )
 
+    return SignInReturn(
+        access_token=session["access_token"],
+        refresh_token=session["refresh_token"],
+        expires=ACCESS_EXPIRES_MINUTES * 60,
+    )
+
+
+@router.post("/refresh", response_model=SignInReturn)
+async def refresh(
+    refresh: dict = Depends(verify_refresh_token),
+):
+    """Rotate a refresh token into a fresh access/refresh pair.
+
+    Send the current refresh token as the bearer. Rotation is single-use:
+    reuse of a consumed token is treated as theft and revokes the session.
+
+    The refresh token TTL is 7 days (configured via REFRESH_EXPIRES_MINUTES).
+    Returns new access_token + new refresh_token.
+    """
+    if refresh.get("stype") == "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Use /auth/admin_refresh for admin sessions",
+        )
+    session = await rotate_refresh_token(refresh)
     return SignInReturn(
         access_token=session["access_token"],
         refresh_token=session["refresh_token"],
