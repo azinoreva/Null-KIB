@@ -5,16 +5,19 @@ import hmac
 import json
 import os
 import secrets
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.staticfiles import StaticFiles
 
 from app.database.db import get_db
+from app.database.models import Update
 from app.models.updates import Categories, DeleteUpdate, updatesModel
 from app.routes.admin import (
     ADMIN_REFRESH_TTL_MINUTES,
@@ -34,7 +37,7 @@ from app.routes.admin import (
     unban_account,
     updates_stats,
 )
-from app.routes.updates import _load_feed, delete_update
+from app.routes.updates import delete_update
 from app.utility._redis import get_redis_client
 from app.utility.auth import (
     issue_session,
@@ -43,7 +46,6 @@ from app.utility.auth import (
     rotate_refresh_token,
     verify_refresh_token,
 )
-from app.utility.update_feed_cache import FeedFilters
 
 
 router = APIRouter()
@@ -428,8 +430,25 @@ async def updates_page(request: Request, db: AsyncSession = Depends(get_db)):
     admin, _ = await _admin_context(request)
     if admin is None:
         return _redirect("/console/login", request)
-    data, _, _ = await _load_feed(db, FeedFilters(), 0)
-    updates = data.get("updates", []) if isinstance(data, dict) else []
+    now = int(time.time())
+    result = await db.execute(
+        select(Update)
+        .where(Update.expires_at > now)
+        .order_by(Update.seq.desc())
+        .limit(100)
+    )
+    rows = list(result.scalars())
+    updates = [
+        {
+            "update_id": row.update_id,
+            "seq": row.seq,
+            "nickname": row.nickname,
+            "text": row.text,
+            "media": row.media,
+            "categories": [],
+        }
+        for row in rows
+    ]
     return _render(
         request,
         "updates.html",

@@ -333,6 +333,10 @@ h2 {
     font-size: 20px
 }
 
+.metric-icon i {
+    font-size: 18px
+}
+
 .metric-card>strong {
     font-size: 38px;
     line-height: 1.12;
@@ -373,6 +377,10 @@ h2 {
     place-items: center;
     color: var(--green);
     background: #152019
+}
+
+.panel-glyph i {
+    font-size: 15px
 }
 
 .category-list {
@@ -437,6 +445,10 @@ h2 {
     background: #1b281c;
     color: var(--green);
     font-size: 19px
+}
+
+.action-icon i {
+    font-size: 16px
 }
 
 .action-card>span:nth-child(2) {
@@ -643,6 +655,10 @@ h2 {
     margin: auto
 }
 
+.empty-symbol i {
+    font-size: 20px
+}
+
 .form-panel {
     margin: 20px 0 30px
 }
@@ -746,6 +762,10 @@ h2 {
 .ban-mark {
     color: var(--red);
     font-size: 19px
+}
+
+.ban-mark i {
+    font-size: 16px
 }
 
 .ban-main,
@@ -854,6 +874,10 @@ h2 {
     color: #071006;
     font-size: 22px;
     margin-bottom: 18px
+}
+
+.success-mark i {
+    font-size: 20px
 }
 
 .success-panel h1 {
@@ -1065,6 +1089,10 @@ h2 {
         font-size: 17px
     }
 
+    .nav-icon i {
+        font-size: 15px
+    }
+
     .sidebar-foot {
         margin-top: auto;
         padding: 12px;
@@ -1181,6 +1209,10 @@ h2 {
     background: transparent;
     cursor: pointer;
     transition: border-color .14s, color .14s
+}
+
+.composer-attach i {
+    font-size: 14px
 }
 
 .composer-attach:hover {
@@ -1398,6 +1430,11 @@ h2 {
     margin-top: 6px
 }
 
+.post-media-notice i {
+    font-size: 12px;
+    margin-right: 4px
+}
+
 .post-categories {
     display: flex;
     flex-wrap: wrap;
@@ -1423,7 +1460,7 @@ h2 {
     color: var(--muted)
 }
 
-.empty-state .material-symbols-outlined {
+.empty-state i {
     font-size: 48px;
     color: #3a4a3e
 }

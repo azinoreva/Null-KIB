@@ -1,5 +1,5 @@
 {% extends "base.html" %}
 {% block title %}Update published{% endblock %}
 {% block content %}
-<div class="success-panel"><div class="success-mark">✓</div><div class="eyebrow">PUBLISHED</div><h1>Your update is live.</h1><p>{{ result.text }}</p><div class="report-meta"><span>POST ID <code>{{ result.update_id }}</code></span><span>{{ result.expires }} seconds lifetime</span></div><a class="button button-primary" href="/console/publish">Write another</a></div>
+<div class="success-panel"><div class="success-mark"><i class="fa fa-check"></i></div><div class="eyebrow">PUBLISHED</div><h1>Your update is live.</h1><p>{{ result.text }}</p><div class="report-meta"><span>POST ID <code>{{ result.update_id }}</code></span><span>{{ result.expires }} seconds lifetime</span></div><a class="button button-primary" href="/console/publish">Write another</a></div>
 {% endblock %}

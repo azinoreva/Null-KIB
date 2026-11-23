@@ -17,54 +17,21 @@
                 <span class="post-avatar">{{ post.nickname[:1] }}</span>
                 <div class="post-meta">
                     <span class="post-author">{{ post.nickname }}</span>
-                    <span class="post-time">#{post.seq}</span>
+                    <span class="post-time">#{{ post.seq }}</span>
                 </div>
             </div>
             <div class="post-body">
-                <div class="post-content">
-                    {% set text = post.text %}
-                    {% if '!*[' in text %}
-                        {% set parts = text.split('\n') %}
-                        {% for part in parts %}
-                            {% if part startswith '!*' and part endswith '*' %}
-                                {% set inner = part[2:-1] %}
-                                {% set pipe = inner.find('|') %}
-                                {% set mtype = inner[:pipe] if pipe > 0 else inner %}
-                                {% set murl = inner[pipe+1:] if pipe > 0 else '' %}
-                                {% if mtype == 'image' %}
-                                    <img class="post-media-img" src="{{ murl }}" alt="Attached image">
-                                {% elif mtype == 'video' %}
-                                    <video class="post-media-video" controls src="{{ murl }}"></video>
-                                {% elif mtype == 'audio' %}
-                                    <audio class="post-media-audio" controls src="{{ murl }}"></audio>
-                                {% else %}
-                                    <span class="post-media-text">{{ murl }}</span>
-                                {% endif %}
-                            {% else %}
-                                {{ part | urlize }}<br>
-                            {% endif %}
-                        {% endfor %}
-                    {% else %}
-                        {{ post.text | urlize }}
-                    {% endif %}
-                </div>
-                {% if post.media and '!*[' not in post.text %}
-                <div class="post-media-notice">Media attached</div>
+                <div class="post-content">{{ post.text }}</div>
+                {% if post.media %}
+                <div class="post-media-notice"><i class="fa fa-paperclip"></i> Media attached</div>
                 {% endif %}
             </div>
-            {% if post.categories %}
-            <div class="post-categories">
-                {% for cat in post.categories %}
-                <span class="tag">{{ cat }}</span>
-                {% endfor %}
-            </div>
-            {% endif %}
         </article>
         {% endfor %}
     </div>
 {% else %}
     <div class="empty-state">
-        <span class="material-symbols-outlined">schedule</span>
+        <i class="fa fa-inbox"></i>
         <p>No posts yet.</p>
     </div>
 {% endif %}

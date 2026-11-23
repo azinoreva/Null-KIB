@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#070b08">
   <title>{% block title %}NULL Console{% endblock %} · NULL</title>
   <link rel="stylesheet" href="/console/static/console.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/4.7.0/css/font-awesome.min.css">
   <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.11/dist/htmx.min.js" integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg" crossorigin="anonymous" defer></script>
   <script src="/console/static/console.js" defer></script>
 </head>
@@ -18,12 +19,12 @@
       </a>
       <div class="side-label">OPERATIONS</div>
       <nav class="nav-links" aria-label="Main navigation">
-        <a class="nav-link {% if active == 'dashboard' %}active{% endif %}" href="/console"><span class="nav-icon">◫</span>Overview</a>
-        <a class="nav-link {% if active == 'reports' %}active{% endif %}" href="/console/reports"><span class="nav-icon">⚑</span>Reports</a>
-        <a class="nav-link {% if active == 'bans' %}active{% endif %}" href="/console/bans"><span class="nav-icon">⊘</span>Bans</a>
-        <a class="nav-link {% if active == 'invites' %}active{% endif %}" href="/console/invites"><span class="nav-icon">⌁</span>Invite pins</a>
-        <a class="nav-link {% if active == 'publish' %}active{% endif %}" href="/console/publish"><span class="nav-icon">↗</span>Server post</a>
-        <a class="nav-link {% if active == 'updates' %}active{% endif %}" href="/console/updates"><span class="nav-icon">⌘</span>Server posts</a>
+        <a class="nav-link {% if active == 'dashboard' %}active{% endif %}" href="/console"><span class="nav-icon"><i class="fa fa-dashboard"></i></span>Overview</a>
+        <a class="nav-link {% if active == 'reports' %}active{% endif %}" href="/console/reports"><span class="nav-icon"><i class="fa fa-flag"></i></span>Reports</a>
+        <a class="nav-link {% if active == 'bans' %}active{% endif %}" href="/console/bans"><span class="nav-icon"><i class="fa fa-ban"></i></span>Bans</a>
+        <a class="nav-link {% if active == 'invites' %}active{% endif %}" href="/console/invites"><span class="nav-icon"><i class="fa fa-key"></i></span>Invite pins</a>
+        <a class="nav-link {% if active == 'publish' %}active{% endif %}" href="/console/publish"><span class="nav-icon"><i class="fa fa-pencil"></i></span>Server post</a>
+        <a class="nav-link {% if active == 'updates' %}active{% endif %}" href="/console/updates"><span class="nav-icon"><i class="fa fa-list"></i></span>Server posts</a>
       </nav>
       <div class="sidebar-foot">
         <span class="online-dot"></span><span>SERVER ONLINE</span>
@@ -46,12 +47,12 @@
     </main>
   </div>
   <nav class="mobile-nav" aria-label="Mobile navigation">
-    <a class="{% if active == 'dashboard' %}active{% endif %}" href="/console"><span>◫</span>Home</a>
-    <a class="{% if active == 'reports' %}active{% endif %}" href="/console/reports"><span>⚑</span>Reports</a>
-    <a class="{% if active == 'bans' %}active{% endif %}" href="/console/bans"><span>⊘</span>Bans</a>
-    <a class="{% if active == 'invites' %}active{% endif %}" href="/console/invites"><span>⌁</span>Invites</a>
-    <a class="{% if active == 'publish' %}active{% endif %}" href="/console/publish"><span>↗</span>Post</a>
-    <a class="{% if active == 'updates' %}active{% endif %}" href="/console/updates"><span>⌘</span>Posts</a>
+    <a class="{% if active == 'dashboard' %}active{% endif %}" href="/console"><i class="fa fa-dashboard"></i>Home</a>
+    <a class="{% if active == 'reports' %}active{% endif %}" href="/console/reports"><i class="fa fa-flag"></i>Reports</a>
+    <a class="{% if active == 'bans' %}active{% endif %}" href="/console/bans"><i class="fa fa-ban"></i>Bans</a>
+    <a class="{% if active == 'invites' %}active{% endif %}" href="/console/invites"><i class="fa fa-key"></i>Invites</a>
+    <a class="{% if active == 'publish' %}active{% endif %}" href="/console/publish"><i class="fa fa-pencil"></i>Post</a>
+    <a class="{% if active == 'updates' %}active{% endif %}" href="/console/updates"><i class="fa fa-list"></i>Posts</a>
   </nav>
 </body>
 </html>

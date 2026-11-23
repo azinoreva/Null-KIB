@@ -7,20 +7,20 @@
 </div>
 <div class="section-label">CONTENT HEALTH <span>LIVE DATA</span></div>
 <div class="metric-grid">
-  <article class="metric-card metric-primary"><div class="metric-top"><span>Live posts</span><span class="metric-icon">▤</span></div><strong>{{ stats.total_updates }}</strong><small>Current server total</small></article>
-  <article class="metric-card"><div class="metric-top"><span>With media</span><span class="metric-icon">▧</span></div><strong>{{ stats.with_media }}</strong><small>Posts containing media</small></article>
-  <article class="metric-card"><div class="metric-top"><span>Text only</span><span class="metric-icon">≡</span></div><strong>{{ stats.without_media }}</strong><small>Posts without media</small></article>
+  <article class="metric-card metric-primary"><div class="metric-top"><span>Live posts</span><span class="metric-icon"><i class="fa fa-file-text"></i></span></div><strong>{{ stats.total_updates }}</strong><small>Current server total</small></article>
+  <article class="metric-card"><div class="metric-top"><span>With media</span><span class="metric-icon"><i class="fa fa-image"></i></span></div><strong>{{ stats.with_media }}</strong><small>Posts containing media</small></article>
+  <article class="metric-card"><div class="metric-top"><span>Text only</span><span class="metric-icon"><i class="fa fa-align-left"></i></span></div><strong>{{ stats.without_media }}</strong><small>Posts without media</small></article>
 </div>
 <div class="content-grid">
   <section class="panel">
-    <div class="panel-heading"><div><div class="eyebrow">BREAKDOWN</div><h2>Posts by category</h2></div><span class="panel-glyph">◈</span></div>
+    <div class="panel-heading"><div><div class="eyebrow">BREAKDOWN</div><h2>Posts by category</h2></div><span class="panel-glyph"><i class="fa fa-pie-chart"></i></span></div>
     {% if stats.categories %}<div class="category-list">{% for category, count in stats.categories.items()|sort %}<div class="category-row"><span>{{ category.replace('_', ' ')|title }}</span><div class="bar-track"><i style="--bar: {{ (count * 100 / (stats.total_updates or 1))|round|int }}%"></i></div><strong>{{ count }}</strong></div>{% endfor %}</div>{% else %}<div class="empty-state">No category data yet.</div>{% endif %}
   </section>
   <section class="panel quick-actions">
-    <div class="panel-heading"><div><div class="eyebrow">QUICK ACCESS</div><h2>Operator tools</h2></div><span class="panel-glyph">↗</span></div>
-    <a href="/console/reports" class="action-card"><span class="action-icon">⚑</span><span><strong>Moderate reports</strong><small>Review and remove reported posts</small></span><b>→</b></a>
-    <a href="/console/bans" class="action-card"><span class="action-icon">⊘</span><span><strong>Manage bans</strong><small>Block or restore an account</small></span><b>→</b></a>
-    <a href="/console/invites" class="action-card"><span class="action-icon">⌁</span><span><strong>Invite access</strong><small>Create or revoke invite pins</small></span><b>→</b></a>
+    <div class="panel-heading"><div><div class="eyebrow">QUICK ACCESS</div><h2>Operator tools</h2></div><span class="panel-glyph"><i class="fa fa-bolt"></i></span></div>
+    <a href="/console/reports" class="action-card"><span class="action-icon"><i class="fa fa-flag"></i></span><span><strong>Moderate reports</strong><small>Review and remove reported posts</small></span><b><i class="fa fa-arrow-right"></i></b></a>
+    <a href="/console/bans" class="action-card"><span class="action-icon"><i class="fa fa-ban"></i></span><span><strong>Manage bans</strong><small>Block or restore an account</small></span><b><i class="fa fa-arrow-right"></i></b></a>
+    <a href="/console/invites" class="action-card"><span class="action-icon"><i class="fa fa-key"></i></span><span><strong>Invite access</strong><small>Create or revoke invite pins</small></span><b><i class="fa fa-arrow-right"></i></b></a>
   </section>
 </div>
 <div class="footnote"><span class="online-dot"></span> Connected to {{ request.url.hostname }} <span class="foot-sep">·</span> Admin actions are recorded on the server</div>
