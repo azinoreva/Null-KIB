@@ -1,4 +1,9 @@
 document.addEventListener('click', (event) => {
+  // Log the event target for debugging
+  const target = event.target;
+  if (target.tagName) {
+    // console.log('Click on:', target.tagName, target.className, target.id);
+  }
   const confirmTarget = event.target.closest('[data-confirm]');
   if (confirmTarget && !window.confirm(confirmTarget.dataset.confirm)) {
     event.preventDefault();
@@ -149,16 +154,18 @@ document.addEventListener('click', (event) => {
   }
 
   const form = document.getElementById('publish-form');
-  form.addEventListener('submit', (e) => {
-    const final = finalText();
-    if (!final) {
-      e.preventDefault();
-      snack('Add a message or attach media first.');
-      return;
-    }
-    textEl.value = final;
-    updateMediaFlag();
-  });
+  if (form) {
+    form.addEventListener('submit', (e) => {
+      const final = finalText();
+      if (!final) {
+        e.preventDefault();
+        snack('Add a message or attach media first.');
+        return;
+      }
+      textEl.value = final;
+      updateMediaFlag();
+    });
+  }
 })();
 
 // -------------------------------------------------------------------------
@@ -195,6 +202,7 @@ function _safeUrl(raw) {
 }
 function _linkifyText(text) {
   // Combine URL and hashtag matches; URLs take priority on overlap.
+  // console.log('_linkifyText called with:', text.substring(0, 50));
   const matches = [];
   for (const m of text.matchAll(_urlRe)) matches.push({s: m.index, e: m.index + m[0].length, t: m[0], k: 'url'});
   for (const m of text.matchAll(_hashRe)) matches.push({s: m.index, e: m.index + m[0].length, t: m[0], k: 'tag'});
@@ -228,7 +236,9 @@ function _renderMediaEmbed(kind, raw) {
   return null;
 }
 function renderPostContent(root) {
+  // console.log('renderPostContent called on root:', root ? root.tagName : 'document');
   (root || document).querySelectorAll('.post-content').forEach((el) => {
+    // console.log('rendering post content element', el);
     if (el.dataset.rendered) return;
     const text = el.textContent || '';
     _embedRe.lastIndex = 0;
@@ -264,8 +274,15 @@ function renderPostContent(root) {
 }
 
 function renderConsoleEnhancements(root) {
+  // console.log('renderConsoleEnhancements called with root:', root ? root.tagName : 'document');
   renderMultiavatars(root);
   renderPostContent(root);
 }
-document.addEventListener('DOMContentLoaded', () => renderConsoleEnhancements());
-document.body.addEventListener('htmx:load', (e) => renderConsoleEnhancements(e.detail.elt));
+document.addEventListener('DOMContentLoaded', () => {
+  // console.log('DOMContentLoaded firing renderConsoleEnhancements');
+  renderConsoleEnhancements();
+});
+document.body.addEventListener('htmx:load', (e) => {
+  // console.log('htmx:load triggered, rendering on element', e.detail.elt ? e.detail.elt.tagName : 'none');
+  renderConsoleEnhancements(e.detail.elt);
+});

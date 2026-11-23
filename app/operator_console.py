@@ -105,9 +105,13 @@ def _harden(response: Response) -> Response:
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
-        "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+        "style-src 'self' fonts.googleapis.com; img-src 'self' data:; connect-src 'self'; "
         "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
+    # Log CSP for debugging
+    import logging
+    logger = logging.getLogger('csp')
+    logger.debug(f"CSP header set: {response.headers.get('Content-Security-Policy', 'none')}")
     return response
 
 
@@ -412,20 +416,28 @@ async def publish_update(
     csrf: str = Form(...),
     db: AsyncSession = Depends(get_db),
 ):
-    _check_csrf(request, csrf)
-    admin, _ = await _admin_context(request)
-    if admin is None:
-        return _redirect("/console/login", request)
-    out_text = text.strip()
-    out_text = out_text[:10000]
-    payload = updatesModel(
-        nickname=nickname.strip(),
-        text=out_text,
-        media=media,
-        categories=[],
-    )
-    result = await admin_write_update(payload, admin=admin, db=db)
-    return _render(request, "published.html", {"admin": admin, "result": result, "active": "publish"})
+    import logging
+    logger = logging.getLogger('publish')
+    try:
+        logger.info(f"Publish request from session {request.session.get('sid', 'none')}")
+        _check_csrf(request, csrf)
+        admin, _ = await _admin_context(request)
+        if admin is None:
+            return _redirect("/console/login", request)
+        out_text = text.strip()
+        out_text = out_text[:10000]
+        payload = updatesModel(
+            nickname=nickname.strip(),
+            text=out_text,
+            media=media,
+            categories=[],
+        )
+        result = await admin_write_update(payload, admin=admin, db=db)
+        logger.info(f"Publish successful, update_id={result.update_id}")
+        return _render(request, "published.html", {"admin": admin, "result": result, "active": "publish"})
+    except Exception as e:
+        logger.error(f"Publish error: {str(e)}", exc_info=True)
+        raise
 
 
 @router.get("/console/updates", response_class=HTMLResponse)
