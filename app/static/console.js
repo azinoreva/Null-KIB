@@ -186,7 +186,7 @@ function renderMultiavatars(root) {
 // -------------------------------------------------------------------------
 const _embedRe = /!\*([a-z]+)\[([^\]]+)\]\*!/gi;
 const _urlRe = /https?:\/\/[^\s<>"\]]+/g;
-const _hashRe = /#\w{1,20}/g;
+const _hashRe = /#\S{1,20}/g;
 
 function _esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 function _safeUrl(raw) {

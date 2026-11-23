@@ -409,7 +409,6 @@ async def publish_update(
     nickname: str = Form(..., max_length=15),
     text: str = Form(..., max_length=10000),
     media: bool = Form(False),
-    hashtag: str = Form("", max_length=300),
     csrf: str = Form(...),
     db: AsyncSession = Depends(get_db),
 ):
@@ -424,7 +423,6 @@ async def publish_update(
         text=out_text,
         media=media,
         categories=[],
-        hashtag=hashtag.strip() or None,
     )
     result = await admin_write_update(payload, admin=admin, db=db)
     return _render(request, "published.html", {"admin": admin, "result": result, "active": "publish"})
