@@ -383,49 +383,6 @@ async def remove_invite(
     return _redirect("/console/invites", request)
 
 
-# Five publish-page groups that section the flat Categories enum. Every
-# Categories entry belongs to exactly one group (all 78 covered).
-_PUBLISH_CATEGORY_GROUPS: list[tuple[str, str, tuple[Categories, ...]]] = [
-    ("news", "News & Current Affairs", (
-        Categories.politics, Categories.government, Categories.law, Categories.news,
-        Categories.world, Categories.local, Categories.crime, Categories.weather,
-        Categories.disaster,
-    )),
-    ("business", "Business & Economy", (
-        Categories.business, Categories.finance, Categories.investing, Categories.crypto,
-        Categories.markets, Categories.startups, Categories.economy, Categories.real_estate,
-        Categories.jobs, Categories.career,
-    )),
-    ("tech", "Tech & Science", (
-        Categories.technology, Categories.gadgets, Categories.ai, Categories.software,
-        Categories.cybersecurity, Categories.science, Categories.space,
-        Categories.environment, Categories.climate,
-    )),
-    ("health", "Health & Lifestyle", (
-        Categories.health, Categories.medicine, Categories.nutrition, Categories.fitness,
-        Categories.wellness, Categories.mental_health, Categories.parenting,
-        Categories.relationships, Categories.lifestyle,
-    )),
-    ("culture", "Culture & Society", (
-        Categories.education, Categories.academic, Categories.learning, Categories.books,
-        Categories.languages, Categories.study, Categories.entertainment, Categories.movies,
-        Categories.tv, Categories.music, Categories.art, Categories.theater,
-        Categories.celebrity, Categories.pop_culture, Categories.sports, Categories.football,
-        Categories.basketball, Categories.soccer, Categories.tennis, Categories.motorsports,
-        Categories.esports, Categories.gaming, Categories.travel, Categories.food,
-        Categories.cooking, Categories.drinks, Categories.fashion, Categories.beauty,
-        Categories.home_garden, Categories.diy, Categories.automotive, Categories.pets,
-        Categories.animals, Categories.hobbies, Categories.photography, Categories.religion,
-        Categories.spirituality, Categories.social, Categories.community, Categories.activism,
-        Categories.history,
-    )),
-]
-
-
-def _publish_all_categories() -> list[Categories]:
-    return [c for _, _, cats in _PUBLISH_CATEGORY_GROUPS for c in cats]
-
-
 @router.get("/console/publish", response_class=HTMLResponse)
 async def publish_page(request: Request):
     admin, _ = await _admin_context(request)
@@ -434,12 +391,7 @@ async def publish_page(request: Request):
     return _render(
         request,
         "publish.html",
-        {
-            "admin": admin,
-            "category_groups": _PUBLISH_CATEGORY_GROUPS,
-            "all_categories": _publish_all_categories(),
-            "active": "publish",
-        },
+        {"admin": admin, "categories": list(Categories), "active": "publish"},
     )
 
 
@@ -448,10 +400,10 @@ async def publish_update(
     request: Request,
     nickname: str = Form(..., max_length=15),
     text: str = Form(..., max_length=10000),
-    media_type: str = Form("", max_length=10),
-    link: str = Form("", max_length=2000),
+    media: bool = Form(False),
     categories: list[str] = Form([]),
     hashtag: str = Form("", max_length=300),
+    link: str = Form("", max_length=2000),
     csrf: str = Form(...),
     db: AsyncSession = Depends(get_db),
 ):
@@ -459,9 +411,6 @@ async def publish_update(
     admin, _ = await _admin_context(request)
     if admin is None:
         return _redirect("/console/login", request)
-    mt = media_type.strip().lower()
-    if mt not in ("", "video", "image", "audio"):
-        mt = ""
     out_text = text.strip()
     link_url = link.strip()
     if link_url:
@@ -470,7 +419,7 @@ async def publish_update(
     payload = updatesModel(
         nickname=nickname.strip(),
         text=out_text,
-        media=bool(mt),
+        media=media,
         categories=categories,
         hashtag=hashtag.strip() or None,
     )
