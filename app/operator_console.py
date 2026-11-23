@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
@@ -64,6 +64,11 @@ def mount_static(app) -> None:
         StaticFiles(directory=str(_STATIC_DIR)),
         name="console-static",
     )
+
+
+@router.get("/favicon.ico", include_in_schema=False)
+async def favicon() -> FileResponse:
+    return FileResponse(_STATIC_DIR / "favicon.ico", media_type="image/x-icon")
 
 
 def session_signing_key() -> str:

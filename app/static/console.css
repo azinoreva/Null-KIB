@@ -119,6 +119,22 @@ button {
     box-shadow: 0 0 28px #a4f22840
 }
 
+.brand-logo {
+    width: 34px;
+    height: 34px;
+    object-fit: contain;
+    border-radius: 9px;
+    filter: drop-shadow(0 0 12px #a4f22850)
+}
+
+.brand-logo-sm {
+    width: 26px;
+    height: 26px;
+    object-fit: contain;
+    border-radius: 7px;
+    margin-right: 8px
+}
+
 .topbar-right {
     display: flex;
     align-items: center;
@@ -333,8 +349,9 @@ h2 {
     font-size: 20px
 }
 
-.metric-icon i {
-    font-size: 18px
+.metric-icon svg {
+    width: 18px;
+    height: 18px
 }
 
 .metric-card>strong {
@@ -379,8 +396,9 @@ h2 {
     background: #152019
 }
 
-.panel-glyph i {
-    font-size: 15px
+.panel-glyph svg {
+    width: 15px;
+    height: 15px
 }
 
 .category-list {
@@ -447,8 +465,9 @@ h2 {
     font-size: 19px
 }
 
-.action-icon i {
-    font-size: 16px
+.action-icon svg {
+    width: 16px;
+    height: 16px
 }
 
 .action-card>span:nth-child(2) {
@@ -471,6 +490,11 @@ h2 {
 .action-card>b {
     font-weight: 400;
     color: var(--muted)
+}
+
+.action-card>b svg {
+    width: 14px;
+    height: 14px
 }
 
 .footnote {
@@ -515,6 +539,11 @@ h2 {
 .mobile-nav a span {
     font-size: 20px;
     line-height: 1
+}
+
+.mobile-nav a svg {
+    width: 19px;
+    height: 19px
 }
 
 .mobile-nav a.active {
@@ -655,8 +684,9 @@ h2 {
     margin: auto
 }
 
-.empty-symbol i {
-    font-size: 20px
+.empty-symbol svg {
+    width: 20px;
+    height: 20px
 }
 
 .form-panel {
@@ -764,8 +794,9 @@ h2 {
     font-size: 19px
 }
 
-.ban-mark i {
-    font-size: 16px
+.ban-mark svg {
+    width: 16px;
+    height: 16px
 }
 
 .ban-main,
@@ -876,8 +907,9 @@ h2 {
     margin-bottom: 18px
 }
 
-.success-mark i {
-    font-size: 20px
+.success-mark svg {
+    width: 20px;
+    height: 20px
 }
 
 .success-panel h1 {
@@ -923,6 +955,12 @@ h2 {
     font-size: 26px;
     font-weight: 900;
     margin-bottom: 25px
+}
+
+.login-emblem img {
+    width: 32px;
+    height: 32px;
+    object-fit: contain
 }
 
 .login-card h1 {
@@ -1089,8 +1127,9 @@ h2 {
         font-size: 17px
     }
 
-    .nav-icon i {
-        font-size: 15px
+    .nav-icon svg {
+        width: 15px;
+        height: 15px
     }
 
     .sidebar-foot {
@@ -1211,8 +1250,9 @@ h2 {
     transition: border-color .14s, color .14s
 }
 
-.composer-attach i {
-    font-size: 14px
+.composer-attach svg {
+    width: 15px;
+    height: 15px
 }
 
 .composer-attach:hover {
@@ -1430,9 +1470,11 @@ h2 {
     margin-top: 6px
 }
 
-.post-media-notice i {
-    font-size: 12px;
-    margin-right: 4px
+.post-media-notice svg {
+    width: 12px;
+    height: 12px;
+    margin-right: 4px;
+    vertical-align: -1px
 }
 
 .post-categories {
@@ -1460,8 +1502,9 @@ h2 {
     color: var(--muted)
 }
 
-.empty-state i {
-    font-size: 48px;
+.empty-state svg {
+    width: 48px;
+    height: 48px;
     color: #3a4a3e
 }
 
