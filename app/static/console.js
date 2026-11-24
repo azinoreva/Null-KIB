@@ -94,16 +94,17 @@ function setupComposer() {
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfInput ? csrfInput.value : '' },
         body: JSON.stringify({ media_type: kind, declared_size: file.size, encrypted: false }),
       }), 'authorize');
-      if (!auth.object_id) throw new Error('authorize returned no object id');
+      if (!auth.object_id || !auth.upload_url) throw new Error('authorize returned no upload URL');
       console.info('[publish] upload grant', auth.object_id);
 
-      const form = new FormData();
-      form.append('file', file, file.name);
-      const put = await fetch(`/console/media/${auth.object_id}/upload`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'X-CSRF-Token': csrfInput ? csrfInput.value : '' },
-        body: form,
+      // The authorize endpoint returns a presigned PUT capability. Send the
+      // file straight to it; the console server never handles media bytes.
+      const put = await fetch(auth.upload_url, {
+        method: 'PUT',
+        mode: 'cors',
+        credentials: 'omit',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: file,
       });
       if (!put.ok) {
         const detail = await put.text().catch(() => '');

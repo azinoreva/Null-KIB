@@ -1,18 +1,16 @@
 """Server-rendered, admin-only web console for Null-KIB."""
 
-import asyncio
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
-import tempfile
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.templating import Jinja2Templates
@@ -42,10 +40,7 @@ from app.routes.admin import (
     updates_stats,
 )
 from app.routes.media import (
-    MediaAuthorization,
     UploadRequest,
-    _bucket,
-    _storage,
     authorize_download,
     authorize_upload,
 )
@@ -116,8 +111,8 @@ def _harden(response: Response) -> Response:
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
     # Media lives on per-server object storage (R2, S3, custom domains).
-    # Allowing any HTTPS origin here keeps the console portable; scripts,
-    # styles, and connections stay locked down.
+    # Browser uploads go straight to the presigned HTTPS URL returned by the
+    # authorize endpoint, so connect-src must allow HTTPS storage origins.
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
@@ -125,7 +120,7 @@ def _harden(response: Response) -> Response:
         "img-src 'self' data: blob: https:; "
         "media-src 'self' blob: https:; "
         "frame-src https://www.youtube.com https://www.youtube-nocookie.com; "
-        "connect-src 'self'; "
+        "connect-src 'self' https:; "
         "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
     return response
@@ -444,57 +439,6 @@ async def console_media_authorize(
         db=db,
         redis=request.app.state.redis,
     )
-
-
-@router.post("/console/media/{object_id}/upload")
-async def console_media_upload(
-    object_id: str,
-    request: Request,
-    file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db),
-):
-    """Store the file server-side.
-
-    The presigned PUT points at R2, whose bucket has no browser CORS rules.
-    Relaying through this route keeps the browser on the console origin while
-    still using the same authorization row and object key.
-    """
-    _check_csrf(request, request.headers.get("X-CSRF-Token"))
-    admin, _ = await _admin_context(request)
-    if admin is None:
-        raise HTTPException(status_code=401, detail="Sign in again to attach media")
-
-    row = await db.get(MediaAuthorization, object_id)
-    if (
-        not row
-        or row.user_id != admin["sub"]
-        or row.status != "pending"
-        or row.upload_expires_at <= int(time.time())
-    ):
-        raise HTTPException(404, "Upload authorization is invalid or expired")
-
-    total = 0
-    with tempfile.TemporaryFile() as tmp:
-        while True:
-            chunk = await file.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > row.authorized_maximum:
-                raise HTTPException(413, "Media exceeds the authorized size")
-            tmp.write(chunk)
-        if total == 0:
-            raise HTTPException(400, "Empty upload")
-        tmp.seek(0)
-        s3 = _storage()
-        await asyncio.to_thread(
-            s3.upload_fileobj,
-            tmp,
-            _bucket(),
-            row.object_key,
-            ExtraArgs={"ContentType": file.content_type or "application/octet-stream"},
-        )
-    return {"object_id": object_id, "size": total}
 
 
 @router.get("/console/media/{object_id}/download")
