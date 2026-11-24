@@ -58,6 +58,8 @@ function setupComposer() {
   }
 
   const accepts = { image: 'image/*', video: 'video/*', audio: 'audio/*' };
+  // Same capability types the Flutter web composer uses for its direct PUT.
+  const contentTypes = { image: 'image/webp', video: 'video/mp4', audio: 'audio/mpeg' };
 
   document.querySelectorAll('.composer-attach').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -100,13 +102,12 @@ function setupComposer() {
 
       // Same flow as the Flutter web composer: PUT the bytes straight to the
       // presigned capability. The console server never handles media bytes.
-      // Plain PUT: no custom headers and no Content-Type on the wire — just the
-      // raw method + body — so the preflight stays minimal.
       const put = await fetch(auth.upload_url, {
         method: 'PUT',
         mode: 'cors',
         credentials: 'omit',
-        body: await file.arrayBuffer(),
+        headers: { 'Content-Type': contentTypes[kind] || 'application/octet-stream' },
+        body: file,
       });
       if (!put.ok) {
         const detail = await put.text().catch(() => '');
