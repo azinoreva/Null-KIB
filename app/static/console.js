@@ -303,3 +303,49 @@ document.body.addEventListener('htmx:load', (e) => {
   // console.log('htmx:load triggered, rendering on element', e.detail.elt ? e.detail.elt.tagName : 'none');
   renderConsoleEnhancements(e.detail.elt);
 });
+
+// -------------------------------------------------------------------------
+// Invite pin form: show/hide expiry field based on pin type
+// -------------------------------------------------------------------------
+function setupInvitePinForm() {
+  const kindSelect = document.getElementById('pin-kind');
+  const expiryField = document.getElementById('expiry-field');
+  if (!kindSelect || !expiryField) return;
+  function toggleExpiry() {
+    const isPermanent = kindSelect.value === 'permanent';
+    expiryField.style.display = isPermanent ? 'none' : 'block';
+    if (isPermanent) {
+      const input = expiryField.querySelector('input');
+      if (input) input.value = '';
+    }
+  }
+  kindSelect.addEventListener('change', toggleExpiry);
+  // Initial state
+  toggleExpiry();
+}
+document.addEventListener('DOMContentLoaded', setupInvitePinForm);
+document.body.addEventListener('htmx:load', (e) => {
+  if (e.detail.elt && (e.detail.elt.querySelector('#pin-kind') || e.detail.elt.id === 'pin-kind')) {
+    setupInvitePinForm();
+  }
+});
+
+// -------------------------------------------------------------------------
+// Post author click: show copyable server ID
+// -------------------------------------------------------------------------
+function setupPostAuthorClicks(root) {
+  (root || document).querySelectorAll('[data-copy-author]').forEach((el) => {
+    if (el.dataset.rendered) return;
+    el.addEventListener('click', () => {
+      const id = el.getAttribute('data-copy-author');
+      navigator.clipboard.writeText(id).then(() => {
+        const previous = el.textContent;
+        el.innerHTML = '<span class="copied-badge">Copied</span>';
+        window.setTimeout(() => { el.textContent = previous; el.dataset.rendered = '1'; }, 1400);
+      });
+    });
+    el.dataset.rendered = '1';
+  });
+}
+document.addEventListener('DOMContentLoaded', () => setupPostAuthorClicks());
+document.body.addEventListener('htmx:load', (e) => setupPostAuthorClicks(e.detail.elt));

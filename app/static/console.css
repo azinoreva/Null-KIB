@@ -1570,3 +1570,70 @@ h2 {
         padding: 16px
     }
 }
+
+/* Invite pin type dropdown with icons */
+.type-select {
+    width: 100%;
+    position: relative;
+    display: flex;
+    align-items: center
+}
+
+.type-select select {
+    width: 100%;
+    padding: 10px 12px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+    background: #0d1410;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    outline: none;
+    transition: border-color .2s
+}
+
+.type-select select:focus {
+    border-color: var(--green)
+}
+
+.type-select select option {
+    background: #0d1410;
+    color: var(--text);
+    padding: 8px 0
+}
+
+.type-select select svg {
+    width: 14px;
+    height: 14px;
+    margin-right: 8px;
+    vertical-align: -1px
+}
+
+/* Author clickable badge */
+.author-clickable {
+    cursor: pointer;
+    color: var(--green);
+    text-decoration: underline;
+    text-decoration-color: rgba(0,255,102,.3);
+}
+
+.author-clickable:hover {
+    color: var(--green);
+    text-decoration-color: var(--green)
+}
+
+.author-clickable svg {
+    width: 12px;
+    height: 12px;
+    margin-left: 6px;
+    vertical-align: -1px;
+    opacity: .5
+}
+
+.copied-badge {
+    color: var(--green);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .04em
+}

@@ -16,7 +16,7 @@
             <div class="post-header">
                 <span class="post-avatar" data-avatar="{{ post.nickname | e }}"></span>
                 <div class="post-meta">
-                    <span class="post-author">{{ post.nickname }}</span>
+                    <span class="post-author author-clickable" data-copy-author="{{ post.user_id | e }}">{{ post.nickname }}</span>
                 </div>
             </div>
             <div class="post-body">

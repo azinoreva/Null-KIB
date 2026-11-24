@@ -363,7 +363,7 @@ async def add_invite(
     if admin is None or sid is None:
         return _redirect("/console/login", request)
     try:
-        expiry = int(expires_in) if expires_in.strip() else None
+        expiry = int(expires_in.strip()) * 3600 if expires_in.strip() else None
         result = await create_invite_pin(
             InvitePinRequest(kind=kind, pin=pin.strip() or None, expires_in=expiry),
             admin=admin,
@@ -458,6 +458,7 @@ async def updates_page(request: Request, db: AsyncSession = Depends(get_db)):
             "update_id": row.update_id,
             "seq": row.seq,
             "nickname": row.nickname,
+            "user_id": row.user_id,
             "text": row.text,
             "media": row.media,
             "categories": [],
