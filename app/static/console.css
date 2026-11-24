@@ -1571,69 +1571,142 @@ h2 {
     }
 }
 
-/* Invite pin type dropdown with icons */
-.type-select {
-    width: 100%;
-    position: relative;
-    display: flex;
-    align-items: center
+/* Invite pin type picker (icons + radios; <option> cannot show SVG) */
+.field-caption {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 6px
 }
 
-.type-select select {
-    width: 100%;
+.kind-picker {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px
+}
+
+.kind-option {
+    position: relative;
+    display: block;
+    cursor: pointer
+}
+
+.kind-option input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none
+}
+
+.kind-option span {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     padding: 10px 12px;
     font-size: 13px;
     font-weight: 500;
-    color: var(--text);
+    color: var(--muted);
     background: #0d1410;
     border: 1px solid var(--line);
     border-radius: 8px;
-    outline: none;
-    transition: border-color .2s
+    transition: border-color .2s, color .2s, background .2s
 }
 
-.type-select select:focus {
-    border-color: var(--green)
+.kind-option span svg {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 auto
 }
 
-.type-select select option {
-    background: #0d1410;
-    color: var(--text);
-    padding: 8px 0
+.kind-option:hover span {
+    border-color: #45662f
 }
 
-.type-select select svg {
-    width: 14px;
-    height: 14px;
-    margin-right: 8px;
-    vertical-align: -1px
+.kind-option input:checked + span {
+    color: var(--green);
+    border-color: var(--green);
+    background: #142015;
+    box-shadow: 0 0 16px #a4f22826
 }
 
-/* Author clickable badge */
+.kind-option input:focus-visible + span {
+    outline: 2px solid var(--green);
+    outline-offset: 2px
+}
+
+/* Post author button: click reveals the copyable user ID */
 .author-clickable {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text);
     cursor: pointer;
-    color: var(--green);
-    text-decoration: underline;
-    text-decoration-color: rgba(0,255,102,.3);
+    text-align: left
 }
 
-.author-clickable:hover {
-    color: var(--green);
-    text-decoration-color: var(--green)
+.author-clickable:hover,
+.author-clickable[aria-expanded="true"] {
+    color: var(--green)
 }
 
-.author-clickable svg {
-    width: 12px;
-    height: 12px;
-    margin-left: 6px;
-    vertical-align: -1px;
-    opacity: .5
+.author-clickable::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(45deg);
+    margin-left: 2px;
+    opacity: .6;
+    transition: transform .2s
 }
 
-.copied-badge {
+.author-clickable[aria-expanded="true"]::after {
+    transform: rotate(-135deg)
+}
+
+.author-id-panel {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #0d1410
+}
+
+.author-id-panel[hidden] {
+    display: none
+}
+
+.author-id-value {
+    flex: 1 1 200px;
+    min-width: 0;
+    font-family: var(--mono, monospace);
+    font-size: 12px;
     color: var(--green);
-    font-weight: 600;
+    word-break: break-all
+}
+
+.author-id-copy {
+    padding: 5px 10px;
     font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: .04em
+    font-weight: 600;
+    color: var(--text);
+    background: #152019;
+    border: 1px solid #45662f;
+    border-radius: 6px;
+    cursor: pointer
+}
+
+.author-id-copy:hover {
+    border-color: var(--green);
+    color: var(--green)
 }

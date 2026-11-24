@@ -226,23 +226,22 @@ async def server_challenge(
 
 
 @router.post("/refresh", response_model=SignInReturn)
-async def refresh(
-    refresh: dict = Depends(verify_refresh_token),
+async def refresh_tokens(
+    refresh_payload: dict = Depends(verify_refresh_token),
 ):
     """Rotate a refresh token into a fresh access/refresh pair.
 
     Send the current refresh token as the bearer. Rotation is single-use:
     reuse of a consumed token is treated as theft and revokes the session.
 
-    The refresh token TTL is 7 days (configured via REFRESH_EXPIRES_MINUTES).
-    Returns new access_token + new refresh_token.
+    The rotated refresh token keeps the original 7-day lifetime.
     """
-    if refresh.get("stype") == "admin":
+    if refresh_payload.get("stype") == "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Use /auth/admin_refresh for admin sessions",
+            detail="Admin sessions must use /admin/admin_refresh",
         )
-    session = await rotate_refresh_token(refresh)
+    session = await rotate_refresh_token(refresh_payload)
     return SignInReturn(
         access_token=session["access_token"],
         refresh_token=session["refresh_token"],

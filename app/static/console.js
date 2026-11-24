@@ -1,9 +1,4 @@
 document.addEventListener('click', (event) => {
-  // Log the event target for debugging
-  const target = event.target;
-  if (target.tagName) {
-    // console.log('Click on:', target.tagName, target.className, target.id);
-  }
   const confirmTarget = event.target.closest('[data-confirm]');
   if (confirmTarget && !window.confirm(confirmTarget.dataset.confirm)) {
     event.preventDefault();
@@ -17,7 +12,7 @@ document.addEventListener('click', (event) => {
       const previous = copyTarget.textContent;
       copyTarget.textContent = 'Copied';
       window.setTimeout(() => { copyTarget.textContent = previous; }, 1400);
-    });
+    }).catch((err) => console.error('[copy] clipboard write failed:', err.message));
   }
 
   const toggleTarget = event.target.closest('[data-toggle-password]');
@@ -31,6 +26,16 @@ document.addEventListener('click', (event) => {
         show.style.display = input.type === 'password' ? 'block' : 'none';
         hide.style.display = input.type === 'password' ? 'none' : 'block';
       }
+    }
+  }
+
+  const authorToggle = event.target.closest('[data-author-toggle]');
+  if (authorToggle) {
+    const panel = authorToggle.parentElement.querySelector('.author-id-panel');
+    if (panel) {
+      const open = panel.hidden;
+      panel.hidden = !open;
+      authorToggle.setAttribute('aria-expanded', String(open));
     }
   }
 });
@@ -85,6 +90,7 @@ document.addEventListener('click', (event) => {
       if (!dl.download_url) throw new Error('no-download-url');
       addAttachment(kind, file, auth.object_id, dl.download_url);
     } catch (err) {
+      console.error('[publish] media attach failed:', err.message);
       snack('Could not attach media. Try again.');
     }
   }
@@ -169,39 +175,54 @@ document.addEventListener('click', (event) => {
 })();
 
 // -------------------------------------------------------------------------
-// Publish page: remove media attachment
+// Multiavatar: CDN first, local copy in /console/static as the fallback
 // -------------------------------------------------------------------------
-// (Remove buttons are wired per-row in addAttachment.)
+const MULTIAVATAR_CDN = 'https://cdn.jsdelivr.net/npm/@multiavatar/multiavatar@1.0.7/multiavatar.min.js';
+const MULTIAVATAR_LOCAL = '/console/static/multiavatar.min.js';
+let _multiavatarLoading = null;
 
-// -------------------------------------------------------------------------
-// Multiavatar rendering
-// -------------------------------------------------------------------------
-function renderMultiavatars(root) {
-  if (typeof multiavatar !== 'function') {
-    // Try to load multiavatar from CDN, fall back to local min.js
-    var script = document.createElement('script');
-    script.src = 'https://cdn.jsdelivr.net/npm/@multiavatar/multiavatar@1.0.7/dist/multiavatar.min.js';
-    script.async = true;
-    script.onerror = function() {
-      // CDN failed, try local file
-      if (document.querySelector('script[src$="multiavatar.min.js"]')) {
-        renderMultiavatars.root = root;
-        renderMultiavatars();
-      }
-    };
-    script.onload = function() {
-      renderMultiavatars(root);
-    };
-    document.head.appendChild(script);
-    return;
+function _loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => resolve(src);
+    s.onerror = () => reject(new Error('failed to load ' + src));
+    document.head.appendChild(s);
+  });
+}
+
+function _checkMultiavatar(src) {
+  if (typeof multiavatar !== 'function') throw new Error('multiavatar not defined after ' + src);
+  console.info('[avatars] multiavatar loaded from', src);
+}
+
+function loadMultiavatar() {
+  if (typeof multiavatar === 'function') return Promise.resolve();
+  if (!_multiavatarLoading) {
+    _multiavatarLoading = _loadScript(MULTIAVATAR_CDN)
+      .then(_checkMultiavatar)
+      .catch((err) => {
+        console.warn('[avatars] CDN failed, falling back to local copy:', err.message);
+        return _loadScript(MULTIAVATAR_LOCAL).then(_checkMultiavatar);
+      })
+      .then(() => renderMultiavatars())
+      .catch((err) => console.error('[avatars] no multiavatar library available:', err.message));
   }
-  (root || document).querySelectorAll('[data-avatar]').forEach((el) => {
-    if (el.dataset.rendered) return;
-    const seed = el.dataset.avatar || 'null';
+  return _multiavatarLoading;
+}
+
+function renderMultiavatars(root) {
+  const targets = (root || document).querySelectorAll('[data-avatar]');
+  if (targets.length === 0) return;
+  if (typeof multiavatar !== 'function') { loadMultiavatar(); return; }
+  targets.forEach((el) => {
+    if (el.querySelector('svg')) return;
     try {
-      el.innerHTML = multiavatar(seed);
-      el.dataset.rendered = '1';
-    } catch (_) {}
+      el.innerHTML = multiavatar(el.dataset.avatar || 'null');
+    } catch (err) {
+      console.error('[avatars] render failed:', err.message);
+    }
   });
 }
 
@@ -210,7 +231,8 @@ function renderMultiavatars(root) {
 // -------------------------------------------------------------------------
 const _embedRe = /!\*([a-z]+)\[([^\]]+)\]\*!/gi;
 const _urlRe = /https?:\/\/[^\s<>"\]]+/g;
-const _hashRe = /#\S{1,20}/g;
+// '#' up to the next space; tags longer than 20 characters are not tags.
+const _hashRe = /(?<!\S)#\S{1,20}(?=\s|$)/g;
 
 function _esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 function _safeUrl(raw) {
@@ -218,8 +240,7 @@ function _safeUrl(raw) {
   try { const u = new URL(url); return (u.protocol === 'http:' || u.protocol === 'https:') ? url : null; } catch (_) { return null; }
 }
 function _linkifyText(text) {
-  // Combine URL and hashtag matches; URLs take priority on overlap.
-  // console.log('_linkifyText called with:', text.substring(0, 50));
+  // URLs take priority where a '#' is part of a URL.
   const matches = [];
   for (const m of text.matchAll(_urlRe)) matches.push({s: m.index, e: m.index + m[0].length, t: m[0], k: 'url'});
   for (const m of text.matchAll(_hashRe)) matches.push({s: m.index, e: m.index + m[0].length, t: m[0], k: 'tag'});
@@ -241,111 +262,70 @@ function _linkifyText(text) {
   return out;
 }
 function _renderMediaEmbed(kind, raw) {
+  // Repost markers carry serverId|updateId, not a URL.
+  if (kind === 'repost') return `<div class="post-embed post-embed-repost"><span class="post-repost-label">Repost</span></div>`;
   const sep = raw.indexOf('|');
-  const mediaUrl = sep > 0 ? raw.slice(sep + 1) : raw;
-  const href = _safeUrl(mediaUrl);
+  const href = _safeUrl(sep > 0 ? raw.slice(sep + 1) : raw);
   if (!href) return null;
-  if (kind === 'image') return `<div class="post-embed"><img class="post-embed-image" src="${_esc(href)}" alt="Post image" loading="lazy"></div>`;
+  if (kind === 'image') return `<div class="post-embed"><img class="post-embed-image" src="${_esc(href)}" alt="" loading="lazy"></div>`;
   if (kind === 'video') return `<div class="post-embed"><video class="post-embed-video" src="${_esc(href)}" controls preload="metadata"></video></div>`;
   if (kind === 'audio') return `<div class="post-embed"><audio class="post-embed-audio" src="${_esc(href)}" controls preload="metadata"></audio></div>`;
   if (kind === 'youtube') return `<div class="post-embed"><a class="post-link" href="${_esc(href)}" target="_blank" rel="noopener noreferrer">${_esc(href)}</a></div>`;
-  if (kind === 'repost') return `<div class="post-embed post-embed-repost"><span class="post-repost-label">Repost</span></div>`;
   return null;
 }
 function renderPostContent(root) {
-  // console.log('renderPostContent called on root:', root ? root.tagName : 'document');
   (root || document).querySelectorAll('.post-content').forEach((el) => {
-    // console.log('rendering post content element', el);
-    if (el.dataset.rendered) return;
+    // Already rendered and still in place. If LiveView/htmx put plain text back,
+    // the wrapper is gone and we render again.
+    if (el.querySelector(':scope > .post-rendered')) return;
     const text = el.textContent || '';
     _embedRe.lastIndex = 0;
-    const matches = [...text.matchAll(_embedRe)];
-    if (matches.length === 0) {
-      // No markers - still linkify URLs and hashtags
-      el.innerHTML = _linkifyText(text);
-      el.dataset.rendered = '1';
-      return;
-    }
     let html = '';
     let cursor = 0;
-    let hasMedia = false;
-    for (const m of matches) {
+    for (const m of text.matchAll(_embedRe)) {
       const before = text.slice(cursor, m.index).trim();
       if (before) html += `<div class="post-text-block">${_linkifyText(before)}</div>`;
       cursor = m.index + m[0].length;
-      const kind = m[1].toLowerCase();
-      const raw = m[2].trim();
-      const embed = _renderMediaEmbed(kind, raw);
-      if (embed) { html += embed; if (['image','video','audio','youtube'].includes(kind)) hasMedia = true; }
+      // Unrenderable markers stay visible as text instead of disappearing.
+      html += _renderMediaEmbed(m[1].toLowerCase(), m[2].trim()) || `<div class="post-text-block">${_esc(m[0])}</div>`;
     }
     const tail = text.slice(cursor).trim();
     if (tail) html += `<div class="post-text-block">${_linkifyText(tail)}</div>`;
-    if (html) el.innerHTML = html;
-    el.dataset.rendered = '1';
-    // Hide "Media attached" notice if we rendered embedded media
-    if (hasMedia) {
-      const notice = el.closest('.post-body')?.querySelector('.post-media-notice');
-      if (notice) notice.style.display = 'none';
-    }
+    el.innerHTML = `<div class="post-rendered">${html}</div>`;
   });
+}
+
+// -------------------------------------------------------------------------
+// Invite pin form: standing pin hides the expiry field
+// -------------------------------------------------------------------------
+function setupInvitePinForm() {
+  const form = document.getElementById('invite-form');
+  if (!form || form.dataset.ready) return;
+  form.dataset.ready = '1';
+  const expiry = document.getElementById('expiry-field');
+  const expiryInput = expiry ? expiry.querySelector('input') : null;
+  const hint = document.getElementById('kind-hint');
+  function sync() {
+    const kind = form.querySelector('input[name="kind"]:checked');
+    const permanent = kind !== null && kind.value === 'permanent';
+    if (expiry) expiry.style.display = permanent ? 'none' : '';
+    if (permanent && expiryInput) expiryInput.value = '';
+    if (hint) {
+      hint.textContent = permanent
+        ? 'Creating a new standing pin revokes the previous one.'
+        : 'A single-use pin stops working after one redemption.';
+    }
+  }
+  form.addEventListener('change', (e) => {
+    if (e.target && e.target.name === 'kind') sync();
+  });
+  sync();
 }
 
 function renderConsoleEnhancements(root) {
-  // console.log('renderConsoleEnhancements called with root:', root ? root.tagName : 'document');
   renderMultiavatars(root);
   renderPostContent(root);
+  setupInvitePinForm();
 }
-document.addEventListener('DOMContentLoaded', () => {
-  // console.log('DOMContentLoaded firing renderConsoleEnhancements');
-  renderConsoleEnhancements();
-});
-document.body.addEventListener('htmx:load', (e) => {
-  // console.log('htmx:load triggered, rendering on element', e.detail.elt ? e.detail.elt.tagName : 'none');
-  renderConsoleEnhancements(e.detail.elt);
-});
-
-// -------------------------------------------------------------------------
-// Invite pin form: show/hide expiry field based on pin type
-// -------------------------------------------------------------------------
-function setupInvitePinForm() {
-  const kindSelect = document.getElementById('pin-kind');
-  const expiryField = document.getElementById('expiry-field');
-  if (!kindSelect || !expiryField) return;
-  function toggleExpiry() {
-    const isPermanent = kindSelect.value === 'permanent';
-    expiryField.style.display = isPermanent ? 'none' : 'block';
-    if (isPermanent) {
-      const input = expiryField.querySelector('input');
-      if (input) input.value = '';
-    }
-  }
-  kindSelect.addEventListener('change', toggleExpiry);
-  // Initial state
-  toggleExpiry();
-}
-document.addEventListener('DOMContentLoaded', setupInvitePinForm);
-document.body.addEventListener('htmx:load', (e) => {
-  if (e.detail.elt && (e.detail.elt.querySelector('#pin-kind') || e.detail.elt.id === 'pin-kind')) {
-    setupInvitePinForm();
-  }
-});
-
-// -------------------------------------------------------------------------
-// Post author click: show copyable server ID
-// -------------------------------------------------------------------------
-function setupPostAuthorClicks(root) {
-  (root || document).querySelectorAll('[data-copy-author]').forEach((el) => {
-    if (el.dataset.rendered) return;
-    el.addEventListener('click', () => {
-      const id = el.getAttribute('data-copy-author');
-      navigator.clipboard.writeText(id).then(() => {
-        const previous = el.textContent;
-        el.innerHTML = '<span class="copied-badge">Copied</span>';
-        window.setTimeout(() => { el.textContent = previous; el.dataset.rendered = '1'; }, 1400);
-      });
-    });
-    el.dataset.rendered = '1';
-  });
-}
-document.addEventListener('DOMContentLoaded', () => setupPostAuthorClicks());
-document.body.addEventListener('htmx:load', (e) => setupPostAuthorClicks(e.detail.elt));
+document.addEventListener('DOMContentLoaded', () => renderConsoleEnhancements());
+document.body.addEventListener('htmx:load', (e) => renderConsoleEnhancements(e.detail.elt));

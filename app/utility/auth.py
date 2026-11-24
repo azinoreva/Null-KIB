@@ -377,7 +377,7 @@ async def issue_session(
 
     await _redis.set(
         _refresh_key(refresh_id),
-        json.dumps({"sub": user_id, "jti": session_jti, "exp": refresh_exp}),
+        json.dumps({"sub": user_id, "jti": session_jti, "exp": refresh_exp, "ttl": refresh_ttl}),
         ex=refresh_ttl,
     )
 
@@ -437,9 +437,20 @@ async def rotate_refresh_token(payload: dict[str, Any]) -> dict[str, str]:
         await _redis.set(_blocked_jti_key(jti), "1", ex=BLOCKLIST_TTL_SECONDS)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token reuse detected")
 
+    # Carry the original refresh lifetime forward (7 days for users), otherwise
+    # the rotated token falls back to REFRESH_TTL_SECONDS (24h).
+    refresh_ttl_seconds = REFRESH_TTL_SECONDS
+    try:
+        refresh_ttl_seconds = int(json.loads(stored).get("ttl", refresh_ttl_seconds))
+    except (TypeError, ValueError, AttributeError):
+        pass
+
     await _redis.delete(_refresh_key(refresh_id))
     return await issue_session(
-        payload["sub"], jti, session_type=payload.get("stype", "access")
+        payload["sub"],
+        jti,
+        refresh_expires_minutes=refresh_ttl_seconds // 60,
+        session_type=payload.get("stype", "access"),
     )
 
 

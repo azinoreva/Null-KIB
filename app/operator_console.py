@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -105,13 +106,11 @@ def _harden(response: Response) -> Response:
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
-        "style-src 'self' fonts.googleapis.com; img-src 'self' data:; connect-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; img-src 'self' data: https://6bafef99f614beef636126ad79ea1b2c.eu.r2.cloudflarestorage.com; "
+        "media-src 'self' https://6bafef99f614beef636126ad79ea1b2c.eu.r2.cloudflarestorage.com; connect-src 'self'; "
         "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
-    # Log CSP for debugging
-    import logging
-    logger = logging.getLogger('csp')
-    logger.debug(f"CSP header set: {response.headers.get('Content-Security-Policy', 'none')}")
     return response
 
 
@@ -407,6 +406,25 @@ async def publish_page(request: Request):
     )
 
 
+_MEDIA_MARKER_RE = re.compile(r"!\*[a-z]+\[[^\]]+\]\*!", re.IGNORECASE)
+_HASHTAG_RE = re.compile(r"(?<!\S)#(\S{1,20})(?=\s|$)")
+
+
+def _extract_hashtags(text: str) -> str | None:
+    """Collect #tags from the post body: '#' up to the next space, max 20 chars.
+
+    Media markers are removed first so URL-ish parts never produce tags.
+    Tags longer than 20 characters are ignored. Stored comma-separated, no '#'.
+    """
+    body = _MEDIA_MARKER_RE.sub(" ", text)
+    tags: list[str] = []
+    for match in _HASHTAG_RE.finditer(body):
+        tag = match.group(1)
+        if tag not in tags:
+            tags.append(tag)
+    return ",".join(tags)[:300] or None
+
+
 @router.post("/console/publish")
 async def publish_update(
     request: Request,
@@ -419,7 +437,7 @@ async def publish_update(
     import logging
     logger = logging.getLogger('publish')
     try:
-        logger.info(f"Publish request from session {request.session.get('sid', 'none')}")
+        logger.info("Publish request received")
         _check_csrf(request, csrf)
         admin, _ = await _admin_context(request)
         if admin is None:
@@ -431,6 +449,7 @@ async def publish_update(
             text=out_text,
             media=media,
             categories=[],
+            hashtag=_extract_hashtags(out_text),
         )
         result = await admin_write_update(payload, admin=admin, db=db)
         logger.info(f"Publish successful, update_id={result.update_id}")
