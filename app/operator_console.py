@@ -22,6 +22,7 @@ from app.database.db import get_db
 from app.database.models import Update
 from app.models.updates import Categories, DeleteUpdate, updatesModel
 from app.routes.admin import (
+    _ADMIN_POSTER_ID,
     ADMIN_REFRESH_TTL_MINUTES,
     ADMIN_TOKEN_TTL_MINUTES,
     BanRequest,
@@ -427,7 +428,9 @@ async def console_media_authorize(
     """Composer upload grant for the signed-in admin.
 
     /api/authorizations needs a user bearer token, which the console session
-    does not carry. This runs the same grant logic under the admin's identity.
+    does not carry. This runs the same grant logic under the reserved
+    server_owner identity used by admin posts; that identity is exempt from
+    user upload limits.
     """
     _check_csrf(request, request.headers.get("X-CSRF-Token"))
     admin, _ = await _admin_context(request)
@@ -435,7 +438,7 @@ async def console_media_authorize(
         raise HTTPException(status_code=401, detail="Sign in again to attach media")
     return await authorize_upload(
         body,
-        user={"sub": admin["sub"]},
+        user={"sub": _ADMIN_POSTER_ID},
         db=db,
         redis=request.app.state.redis,
     )
@@ -450,7 +453,7 @@ async def console_media_download(
     admin, _ = await _admin_context(request)
     if admin is None:
         raise HTTPException(status_code=401, detail="Sign in again to attach media")
-    return await authorize_download(object_id, user={"sub": admin["sub"]}, db=db)
+    return await authorize_download(object_id, user={"sub": _ADMIN_POSTER_ID}, db=db)
 
 
 _MEDIA_MARKER_RE = re.compile(r"!\*[a-z]+\[[^\]]+\]\*!", re.IGNORECASE)

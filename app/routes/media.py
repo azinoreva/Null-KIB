@@ -24,6 +24,7 @@ UPLOAD_TTL = 3600
 RETENTION_TTL = 7 * 24 * 3600
 DAY = 86400
 BATCH_SIZE = 100
+_SERVER_OWNER_ID = "server_owner"
 
 
 class MediaAuthorization(Base):
@@ -101,7 +102,10 @@ async def authorize_upload(
     if body.declared_size > authorized_maximum:
         raise HTTPException(413, "Declared media size exceeds the configured maximum")
     user_id = user["sub"]
-    if not await allow_upload(redis, user_id, body.declared_size):
+    # Admin posts are published as server_owner. That identity must never be
+    # throttled by the user-facing upload limiter.
+    is_server_owner = user_id == _SERVER_OWNER_ID
+    if not is_server_owner and not await allow_upload(redis, user_id, body.declared_size):
         retry = max(await redis.ttl(f"upload:cooldown:{user_id}"), 1)
         raise HTTPException(429, "Upload authorization rate limited", headers={"Retry-After": str(retry)})
     # Insert authorization before signing so issued capabilities are accounted for.
@@ -119,7 +123,8 @@ async def authorize_upload(
     )
     db.add(row)
     await db.flush()
-    await _advance_quota_counter(db, user_id)
+    if not is_server_owner:
+        await _advance_quota_counter(db, user_id)
     s3 = _storage()
     bucket = _bucket()
     upload_url = s3.generate_presigned_url(
