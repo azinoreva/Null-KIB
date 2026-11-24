@@ -177,7 +177,24 @@ document.addEventListener('click', (event) => {
 // Multiavatar rendering
 // -------------------------------------------------------------------------
 function renderMultiavatars(root) {
-  if (typeof multiavatar !== 'function') return;
+  if (typeof multiavatar !== 'function') {
+    // Try to load multiavatar from CDN, fall back to local min.js
+    var script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/@multiavatar/multiavatar@1.0.7/dist/multiavatar.min.js';
+    script.async = true;
+    script.onerror = function() {
+      // CDN failed, try local file
+      if (document.querySelector('script[src$="multiavatar.min.js"]')) {
+        renderMultiavatars.root = root;
+        renderMultiavatars();
+      }
+    };
+    script.onload = function() {
+      renderMultiavatars(root);
+    };
+    document.head.appendChild(script);
+    return;
+  }
   (root || document).querySelectorAll('[data-avatar]').forEach((el) => {
     if (el.dataset.rendered) return;
     const seed = el.dataset.avatar || 'null';
