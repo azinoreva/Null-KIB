@@ -1510,6 +1510,21 @@ h2 {
     background: #000
 }
 
+.post-embed-youtube {
+    width: 100%;
+    max-width: 560px;
+    aspect-ratio: 16 / 9;
+    border: 0;
+    border-radius: 8px;
+    display: block;
+    background: #000
+}
+
+.post-embed .post-link {
+    display: block;
+    margin-top: 6px
+}
+
 .post-embed-audio {
     height: 42px
 }

@@ -94,15 +94,21 @@ function setupComposer() {
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfInput ? csrfInput.value : '' },
         body: JSON.stringify({ media_type: kind, declared_size: file.size, encrypted: false }),
       }), 'authorize');
-      if (!auth.object_id || !auth.upload_url) throw new Error('authorize returned no upload url');
+      if (!auth.object_id) throw new Error('authorize returned no object id');
       console.info('[publish] upload grant', auth.object_id);
 
-      const put = await fetch(auth.upload_url, {
-        method: 'PUT',
-        body: file,
-        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      const form = new FormData();
+      form.append('file', file, file.name);
+      const put = await fetch(`/console/media/${auth.object_id}/upload`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-CSRF-Token': csrfInput ? csrfInput.value : '' },
+        body: form,
       });
-      if (!put.ok) throw new Error(`upload failed: HTTP ${put.status} (check bucket CORS allows PUT from this origin)`);
+      if (!put.ok) {
+        const detail = await put.text().catch(() => '');
+        throw new Error(`upload failed: HTTP ${put.status} ${detail.slice(0, 160)}`);
+      }
       console.info('[publish] upload stored', auth.object_id);
 
       const dl = await readJson(await fetch(`/console/media/${auth.object_id}/download`, { credentials: 'same-origin' }), 'download');
@@ -133,6 +139,11 @@ function setupComposer() {
     rm.addEventListener('click', () => {
       const i = attached.findIndex((a) => a.marker === marker);
       if (i >= 0) attached.splice(i, 1);
+      const pos = textEl.value.indexOf(marker);
+      if (pos >= 0) {
+        textEl.value = textEl.value.slice(0, pos) + textEl.value.slice(pos + marker.length);
+        textEl.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       row.remove();
       updateMediaFlag();
     });
@@ -160,8 +171,9 @@ function setupComposer() {
     updateMediaFlag();
   }
 
-  function updateMediaFlag() {
-    if (mediaFlag) mediaFlag.value = attached.length ? 'true' : 'false';
+  function updateMediaFlag(final = textEl.value) {
+    const hasMarker = /!\*(image|video|audio|youtube|repost)\[/i.test(final);
+    if (mediaFlag) mediaFlag.value = attached.length || hasMarker ? 'true' : 'false';
   }
 
   function insertMarker(marker) {
@@ -172,11 +184,13 @@ function setupComposer() {
   }
 
   function finalText() {
-    const parts = [];
-    const text = textEl.value.trim();
-    if (text) parts.push(text);
-    parts.push(...attached.map((a) => a.marker));
-    return parts.join('\n');
+    let text = _youtubeMarker(textEl.value.trim());
+    // Markers are inserted into the textarea as files are attached. Restore
+    // only ones the user manually deleted, never duplicate existing ones.
+    for (const a of attached) {
+      if (!text.includes(a.marker)) text = text ? `${text}\n${a.marker}` : a.marker;
+    }
+    return text;
   }
 
   const form = document.getElementById('publish-form');
@@ -189,7 +203,7 @@ function setupComposer() {
         return;
       }
       textEl.value = final;
-      updateMediaFlag();
+      updateMediaFlag(final);
     });
   }
 }
@@ -259,6 +273,57 @@ function _safeUrl(raw) {
   const url = raw.replace(/[),.!?;:]+$/, '');
   try { const u = new URL(url); return (u.protocol === 'http:' || u.protocol === 'https:') ? url : null; } catch (_) { return null; }
 }
+const _youtubeHosts = new Set([
+  'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'
+]);
+
+function _youtubeInfo(raw) {
+  const url = _safeUrl(raw);
+  if (!url) return null;
+  let u;
+  try { u = new URL(url); } catch (_) { return null; }
+  if (u.protocol !== 'https:' || u.username || u.password) return null;
+  const host = u.hostname.toLowerCase();
+  if (!_youtubeHosts.has(host)) return null;
+
+  let id = null;
+  if (host.endsWith('youtu.be')) {
+    id = u.pathname.split('/').filter(Boolean)[0] || null;
+  } else if (u.pathname === '/watch') {
+    id = u.searchParams.get('v');
+  } else {
+    const parts = u.pathname.split('/').filter(Boolean);
+    if (parts.length >= 2 && ['embed', 'shorts', 'live'].includes(parts[0])) id = parts[1];
+  }
+  if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+  return { id, url };
+}
+
+function _youtubeEmbedHtml(info) {
+  return `<div class="post-embed"><iframe class="post-embed-youtube" src="https://www.youtube.com/embed/${info.id}" title="YouTube video" allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture" allowfullscreen loading="lazy"></iframe><a class="post-link" href="${_esc(info.url)}" target="_blank" rel="noopener noreferrer">${_esc(info.url)}</a></div>`;
+}
+
+function _youtubeMarker(text) {
+  // Convert plain YouTube links to markers without touching existing markers.
+  _embedRe.lastIndex = 0;
+  const spans = [...text.matchAll(_embedRe)].map((m) => [m.index, m.index + m[0].length]);
+  const overlaps = (s, e) => spans.some(([a, b]) => s < b && e > a);
+  let out = '', cursor = 0;
+  _urlRe.lastIndex = 0;
+  for (const m of text.matchAll(_urlRe)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (overlaps(start, end)) continue;
+    const clean = _safeUrl(m[0]);
+    const info = clean ? _youtubeInfo(clean) : null;
+    if (!info) continue;
+    const tail = m[0].slice(clean.length);
+    out += text.slice(cursor, start) + `!*youtube[yt|${info.url}]*!` + tail;
+    cursor = end;
+  }
+  return out + text.slice(cursor);
+}
+
 function _linkifyText(text) {
   // URLs take priority where a '#' is part of a URL.
   const matches = [];
@@ -270,8 +335,10 @@ function _linkifyText(text) {
     if (m.s < cur) continue;
     if (m.s > cur) out += _esc(text.slice(cur, m.s));
     if (m.k === 'url') {
+      const info = _youtubeInfo(m.t);
       const href = _safeUrl(m.t);
-      if (href) out += `<a class="post-link" href="${_esc(href)}" target="_blank" rel="noopener noreferrer">${_esc(href)}</a>${_esc(m.t.slice(href.length))}`;
+      if (info) out += _youtubeEmbedHtml(info) + _esc(m.t.slice(info.url.length));
+      else if (href) out += `<a class="post-link" href="${_esc(href)}" target="_blank" rel="noopener noreferrer">${_esc(href)}</a>${_esc(m.t.slice(href.length))}`;
       else out += _esc(m.t);
     } else {
       out += `<span class="post-hashtag">${_esc(m.t)}</span>`;
@@ -290,7 +357,10 @@ function _renderMediaEmbed(kind, raw) {
   if (kind === 'image') return `<div class="post-embed"><img class="post-embed-image" src="${_esc(href)}" alt="" loading="lazy"></div>`;
   if (kind === 'video') return `<div class="post-embed"><video class="post-embed-video" src="${_esc(href)}" controls preload="metadata"></video></div>`;
   if (kind === 'audio') return `<div class="post-embed"><audio class="post-embed-audio" src="${_esc(href)}" controls preload="metadata"></audio></div>`;
-  if (kind === 'youtube') return `<div class="post-embed"><a class="post-link" href="${_esc(href)}" target="_blank" rel="noopener noreferrer">${_esc(href)}</a></div>`;
+  if (kind === 'youtube') {
+    const info = _youtubeInfo(sep > 0 ? raw.slice(sep + 1) : raw);
+    return info ? _youtubeEmbedHtml(info) : null;
+  }
   return null;
 }
 function renderPostContent(root) {
