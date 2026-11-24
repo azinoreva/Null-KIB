@@ -51,6 +51,8 @@ function setupComposer() {
   const mediaFlag = document.getElementById('media-flag');
   const csrfInput = document.querySelector('#publish-form input[name="csrf"]');
   const attached = []; // {kind, marker}
+  const MAX_MEDIA = 10;
+  let pending = 0; // uploads in flight, so rapid picks cannot exceed the cap
 
   function snack(msg) {
     const el = document.getElementById('publish-snack');
@@ -87,6 +89,11 @@ function setupComposer() {
   }
 
   async function attachMedia(kind, file) {
+    if (attached.length + pending >= MAX_MEDIA) {
+      snack(`You can attach up to ${MAX_MEDIA} media per post.`);
+      return;
+    }
+    pending++;
     console.info(`[publish] attaching ${kind}: ${file.name} (${file.size} bytes)`);
     snack('Uploading ' + file.name + '…');
     try {
@@ -123,6 +130,9 @@ function setupComposer() {
     } catch (err) {
       console.error('[publish] media attach failed:', err.message);
       snack('Could not attach media: ' + err.message);
+    } finally {
+      pending = Math.max(0, pending - 1);
+      syncAttachButtons();
     }
   }
 
@@ -176,9 +186,15 @@ function setupComposer() {
     updateMediaFlag();
   }
 
+  function syncAttachButtons() {
+    const full = attached.length + pending >= MAX_MEDIA;
+    document.querySelectorAll('.composer-attach').forEach((btn) => { btn.disabled = full; });
+  }
+
   function updateMediaFlag(final = textEl.value) {
     const hasMarker = /!\*(image|video|audio|youtube|repost)\[/i.test(final);
     if (mediaFlag) mediaFlag.value = attached.length || hasMarker ? 'true' : 'false';
+    syncAttachButtons();
   }
 
   function insertMarker(marker) {

@@ -923,6 +923,11 @@ h2 {
     color: #dce8dd
 }
 
+.success-panel .post-content {
+    margin: 0 0 18px;
+    overflow-wrap: anywhere
+}
+
 .success-panel .report-meta {
     border-top: 1px solid #344335;
     padding: 13px 0;
