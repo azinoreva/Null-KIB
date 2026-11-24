@@ -154,11 +154,6 @@ function setupComposer() {
     rm.addEventListener('click', () => {
       const i = attached.findIndex((a) => a.marker === marker);
       if (i >= 0) attached.splice(i, 1);
-      const pos = textEl.value.indexOf(marker);
-      if (pos >= 0) {
-        textEl.value = textEl.value.slice(0, pos) + textEl.value.slice(pos + marker.length);
-        textEl.dispatchEvent(new Event('input', { bubbles: true }));
-      }
       row.remove();
       updateMediaFlag();
     });
@@ -182,7 +177,6 @@ function setupComposer() {
     row.appendChild(mediaEl);
     previewBox.appendChild(row);
     attached.push({ kind, marker });
-    insertMarker(marker);
     updateMediaFlag();
   }
 
@@ -197,17 +191,11 @@ function setupComposer() {
     syncAttachButtons();
   }
 
-  function insertMarker(marker) {
-    // Auto-fill the form: append the media marker into the text field.
-    const current = textEl.value.trim();
-    textEl.value = current ? current + '\n' + marker : marker;
-    textEl.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-
   function finalText() {
     let text = _youtubeMarker(textEl.value.trim());
-    // Markers are inserted into the textarea as files are attached. Restore
-    // only ones the user manually deleted, never duplicate existing ones.
+    // Capabilities are internal plumbing: keep them out of the visible message
+    // box and add them only to the submitted text, one marker per line. The
+    // post renderer turns each into an inline media block.
     for (const a of attached) {
       if (!text.includes(a.marker)) text = text ? `${text}\n${a.marker}` : a.marker;
     }
@@ -221,6 +209,11 @@ function setupComposer() {
       if (!final) {
         e.preventDefault();
         snack('Add a message or attach media first.');
+        return;
+      }
+      if (final.length > 10000) {
+        e.preventDefault();
+        snack('Message is too long with attached media. Shorten it and retry.');
         return;
       }
       textEl.value = final;
