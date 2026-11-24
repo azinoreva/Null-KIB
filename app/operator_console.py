@@ -38,6 +38,7 @@ from app.routes.admin import (
     unban_account,
     updates_stats,
 )
+from app.routes.media import UploadRequest, authorize_download, authorize_upload
 from app.routes.updates import delete_update
 from app.utility._redis import get_redis_client
 from app.utility.auth import (
@@ -106,9 +107,10 @@ def _harden(response: Response) -> Response:
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
-        "style-src 'self' 'unsafe-inline'; "
-        "font-src 'self'; img-src 'self' data: https://6bafef99f614beef636126ad79ea1b2c.eu.r2.cloudflarestorage.com; "
-        "media-src 'self' https://6bafef99f614beef636126ad79ea1b2c.eu.r2.cloudflarestorage.com; connect-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://6bafef99f614beef636126ad79ea1b2c.eu.r2.cloudflarestorage.com; "
+        "media-src 'self' https://6bafef99f614beef636126ad79ea1b2c.eu.r2.cloudflarestorage.com; "
+        "connect-src 'self' https://6bafef99f614beef636126ad79ea1b2c.eu.r2.cloudflarestorage.com; "
         "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
     return response
@@ -404,6 +406,41 @@ async def publish_page(request: Request):
         "publish.html",
         {"admin": admin, "active": "publish"},
     )
+
+
+@router.post("/console/media/authorize")
+async def console_media_authorize(
+    body: UploadRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Composer upload grant for the signed-in admin.
+
+    /api/authorizations needs a user bearer token, which the console session
+    does not carry. This runs the same grant logic under the admin's identity.
+    """
+    _check_csrf(request, request.headers.get("X-CSRF-Token"))
+    admin, _ = await _admin_context(request)
+    if admin is None:
+        raise HTTPException(status_code=401, detail="Sign in again to attach media")
+    return await authorize_upload(
+        body,
+        user={"sub": admin["sub"]},
+        db=db,
+        redis=request.app.state.redis,
+    )
+
+
+@router.get("/console/media/{object_id}/download")
+async def console_media_download(
+    object_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    admin, _ = await _admin_context(request)
+    if admin is None:
+        raise HTTPException(status_code=401, detail="Sign in again to attach media")
+    return await authorize_download(object_id, user={"sub": admin["sub"]}, db=db)
 
 
 _MEDIA_MARKER_RE = re.compile(r"!\*[a-z]+\[[^\]]+\]\*!", re.IGNORECASE)

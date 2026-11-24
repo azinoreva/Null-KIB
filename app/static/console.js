@@ -43,10 +43,13 @@ document.addEventListener('click', (event) => {
 // -------------------------------------------------------------------------
 // Publish page: composer media attach + previews
 // -------------------------------------------------------------------------
-(function () {
-  const previewBox = document.getElementById('media-previews');
+function setupComposer() {
   const textEl = document.getElementById('composer-text');
+  if (!textEl || textEl.dataset.bound) return;
+  textEl.dataset.bound = '1';
+  const previewBox = document.getElementById('media-previews');
   const mediaFlag = document.getElementById('media-flag');
+  const csrfInput = document.querySelector('#publish-form input[name="csrf"]');
   const attached = []; // {kind, marker}
 
   function snack(msg) {
@@ -73,25 +76,42 @@ document.addEventListener('click', (event) => {
     });
   });
 
+  async function readJson(res, step) {
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`${step} failed: HTTP ${res.status} ${detail.slice(0, 200)}`);
+    }
+    return res.json();
+  }
+
   async function attachMedia(kind, file) {
+    console.info(`[publish] attaching ${kind}: ${file.name} (${file.size} bytes)`);
+    snack('Uploading ' + file.name + '…');
     try {
-      const auth = await (await fetch('/api/authorizations', {
+      const auth = await readJson(await fetch('/console/media/authorize', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfInput ? csrfInput.value : '' },
         body: JSON.stringify({ media_type: kind, declared_size: file.size, encrypted: false }),
-      })).json();
-      if (!auth.object_id) throw new Error('no-object');
-      await fetch(auth.upload_url, {
+      }), 'authorize');
+      if (!auth.object_id || !auth.upload_url) throw new Error('authorize returned no upload url');
+      console.info('[publish] upload grant', auth.object_id);
+
+      const put = await fetch(auth.upload_url, {
         method: 'PUT',
         body: file,
         headers: { 'Content-Type': file.type || 'application/octet-stream' },
       });
-      const dl = await (await fetch(`/api/${auth.object_id}/download`)).json();
-      if (!dl.download_url) throw new Error('no-download-url');
+      if (!put.ok) throw new Error(`upload failed: HTTP ${put.status} (check bucket CORS allows PUT from this origin)`);
+      console.info('[publish] upload stored', auth.object_id);
+
+      const dl = await readJson(await fetch(`/console/media/${auth.object_id}/download`, { credentials: 'same-origin' }), 'download');
+      if (!dl.download_url) throw new Error('download returned no url');
       addAttachment(kind, file, auth.object_id, dl.download_url);
+      snack('');
     } catch (err) {
       console.error('[publish] media attach failed:', err.message);
-      snack('Could not attach media. Try again.');
+      snack('Could not attach media: ' + err.message);
     }
   }
 
@@ -172,7 +192,7 @@ document.addEventListener('click', (event) => {
       updateMediaFlag();
     });
   }
-})();
+}
 
 // -------------------------------------------------------------------------
 // Multiavatar: CDN first, local copy in /console/static as the fallback
@@ -326,6 +346,7 @@ function renderConsoleEnhancements(root) {
   renderMultiavatars(root);
   renderPostContent(root);
   setupInvitePinForm();
+  setupComposer();
 }
 document.addEventListener('DOMContentLoaded', () => renderConsoleEnhancements());
 document.body.addEventListener('htmx:load', (e) => renderConsoleEnhancements(e.detail.elt));
