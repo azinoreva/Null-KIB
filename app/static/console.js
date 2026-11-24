@@ -58,6 +58,8 @@ function setupComposer() {
   }
 
   const accepts = { image: 'image/*', video: 'video/*', audio: 'audio/*' };
+  // Same capability types the Flutter web composer uses for its direct PUT.
+  const contentTypes = { image: 'image/webp', video: 'video/mp4', audio: 'audio/mpeg' };
 
   document.querySelectorAll('.composer-attach').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -95,15 +97,16 @@ function setupComposer() {
         body: JSON.stringify({ media_type: kind, declared_size: file.size, encrypted: false }),
       }), 'authorize');
       if (!auth.object_id || !auth.upload_url) throw new Error('authorize returned no upload URL');
+      if (!_trustedMediaUrl(auth.upload_url)) throw new Error('authorize returned an untrusted upload URL');
       console.info('[publish] upload grant', auth.object_id);
 
-      // The authorize endpoint returns a presigned PUT capability. Send the
-      // file straight to it; the console server never handles media bytes.
+      // Same flow as the Flutter web composer: PUT the bytes straight to the
+      // presigned capability. The console server never handles media bytes.
       const put = await fetch(auth.upload_url, {
         method: 'PUT',
         mode: 'cors',
         credentials: 'omit',
-        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        headers: { 'Content-Type': contentTypes[kind] || 'application/octet-stream' },
         body: file,
       });
       if (!put.ok) {
@@ -114,6 +117,7 @@ function setupComposer() {
 
       const dl = await readJson(await fetch(`/console/media/${auth.object_id}/download`, { credentials: 'same-origin' }), 'download');
       if (!dl.download_url) throw new Error('download returned no url');
+      if (!_trustedMediaUrl(dl.download_url)) throw new Error('download returned an untrusted url');
       addAttachment(kind, file, auth.object_id, dl.download_url);
       snack('');
     } catch (err) {
@@ -273,6 +277,16 @@ function _esc(s) { const d = document.createElement('div'); d.textContent = s; r
 function _safeUrl(raw) {
   const url = raw.replace(/[),.!?;:]+$/, '');
   try { const u = new URL(url); return (u.protocol === 'http:' || u.protocol === 'https:') ? url : null; } catch (_) { return null; }
+}
+// Mirrors the Flutter app's `isTrustedMediaUrl`: signed capabilities must be
+// HTTPS, credential-free, default-port, with a real object path.
+function _trustedMediaUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && !u.username && !u.password &&
+      /^[a-z0-9.-]+$/i.test(u.hostname) && (!u.port || u.port === '443') &&
+      u.pathname !== '/' && u.pathname.length > 0;
+  } catch (_) { return false; }
 }
 const _youtubeHosts = new Set([
   'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'
