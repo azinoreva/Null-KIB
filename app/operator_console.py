@@ -127,12 +127,22 @@ def _harden(response: Response) -> Response:
     return response
 
 
+def _static_version() -> str:
+    """Cache-bust console assets from their real file versions."""
+    try:
+        js_mtime = (_STATIC_DIR / "console.js").stat().st_mtime_ns
+        css_mtime = (_STATIC_DIR / "console.css").stat().st_mtime_ns
+        return str(max(js_mtime, css_mtime))
+    except OSError:
+        return str(int(time.time()))
+
+
 def _render(request: Request, template: str, context: dict, status_code: int = 200):
     return _harden(
         templates.TemplateResponse(
             request=request,
             name=template,
-            context={"csrf": _csrf(request), **context},
+            context={"csrf": _csrf(request), **context, "static_version": _static_version()},
             status_code=status_code,
         )
     )
