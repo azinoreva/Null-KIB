@@ -45,12 +45,11 @@ document.addEventListener('click', (event) => {
 // -------------------------------------------------------------------------
 function setupComposer() {
   const textEl = document.getElementById('composer-text');
-  if (!textEl || textEl.dataset.bound) return;
+  const editor = document.getElementById('composer-editor');
+  if (!textEl || !editor || textEl.dataset.bound) return;
   textEl.dataset.bound = '1';
-  const previewBox = document.getElementById('media-previews');
   const mediaFlag = document.getElementById('media-flag');
   const csrfInput = document.querySelector('#publish-form input[name="csrf"]');
-  const attached = []; // {kind, marker}
   const MAX_MEDIA = 10;
   let pending = 0; // uploads in flight, so rapid picks cannot exceed the cap
 
@@ -59,9 +58,115 @@ function setupComposer() {
     if (el) { el.textContent = msg; el.hidden = !msg; }
   }
 
+  // The editable field is the visible source of truth. Every attached file is
+  // a real media element in it, but data-marker holds the internal marker that
+  // is serialized into the hidden textarea (and therefore into the post).
+  function mediaNodes() {
+    return Array.from(editor.querySelectorAll('.composer-media[data-marker]'));
+  }
+
+  function editorText() {
+    let out = '';
+    function walk(node) {
+      if (node.nodeType === Node.TEXT_NODE) { out += node.nodeValue; return; }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      if (node.dataset && node.dataset.marker) { out += node.dataset.marker; return; }
+      const tag = node.tagName.toLowerCase();
+      if (tag === 'br') { out += '\n'; return; }
+      if (tag === 'script' || tag === 'style') return;
+      node.childNodes.forEach(walk);
+      if (tag === 'div' || tag === 'p') out += '\n';
+    }
+    editor.childNodes.forEach(walk);
+    return out;
+  }
+
+  function editorSelection() {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const range = sel.getRangeAt(0);
+    return editor.contains(range.commonAncestorContainer) ? sel : null;
+  }
+
+  function placeCaretAfter(node) {
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.setStartAfter(node);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function endRange() {
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    return range;
+  }
+
+  function insertAtCaret(node) {
+    const sel = editorSelection();
+    if (!sel) editor.focus();
+    const range = sel ? sel.getRangeAt(0) : endRange();
+    range.deleteContents();
+    range.insertNode(node);
+    placeCaretAfter(node);
+  }
+
+  function insertTextAtCaret(text) {
+    const sel = editorSelection();
+    if (!sel) editor.focus();
+    const range = sel ? sel.getRangeAt(0) : endRange();
+    range.deleteContents();
+    const frag = document.createDocumentFragment();
+    let last = null;
+    text.split('\n').forEach((line, i) => {
+      if (i) { const br = document.createElement('br'); frag.appendChild(br); last = br; }
+      if (line) { const tn = document.createTextNode(line); frag.appendChild(tn); last = tn; }
+    });
+    if (!last) last = document.createTextNode('');
+    range.insertNode(frag);
+    placeCaretAfter(last);
+    syncEditor();
+  }
+
+  function syncAttachButtons() {
+    const full = mediaNodes().length + pending >= MAX_MEDIA;
+    document.querySelectorAll('.composer-attach').forEach((btn) => { btn.disabled = full; });
+  }
+
+  function updateMediaFlag(final = textEl.value) {
+    const hasMarker = /!\*(image|video|audio|youtube|repost)\[/i.test(final);
+    if (mediaFlag) mediaFlag.value = mediaNodes().length || hasMarker ? 'true' : 'false';
+    syncAttachButtons();
+  }
+
+  function syncEditor() {
+    const text = editorText();
+    textEl.value = text;
+    editor.classList.toggle('is-empty', !text.length && !mediaNodes().length);
+    updateMediaFlag(text);
+  }
+
   const accepts = { image: 'image/*', video: 'video/*', audio: 'audio/*' };
   // Same capability types the Flutter web composer uses for its direct PUT.
   const contentTypes = { image: 'image/webp', video: 'video/mp4', audio: 'audio/mpeg' };
+
+  editor.addEventListener('input', syncEditor);
+  editor.addEventListener('keydown', (e) => {
+    // Keep the editor as plain text + media blocks, never browser-made HTML.
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      insertTextAtCaret('\n');
+    }
+  });
+  editor.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = (e.clipboardData || window.clipboardData).getData('text/plain').replace(/\r\n?/g, '\n');
+    insertTextAtCaret(text);
+  });
+  editor.addEventListener('drop', (e) => e.preventDefault());
 
   document.querySelectorAll('.composer-attach').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -89,7 +194,7 @@ function setupComposer() {
   }
 
   async function attachMedia(kind, file) {
-    if (attached.length + pending >= MAX_MEDIA) {
+    if (mediaNodes().length + pending >= MAX_MEDIA) {
       snack(`You can attach up to ${MAX_MEDIA} media per post.`);
       return;
     }
@@ -138,68 +243,40 @@ function setupComposer() {
 
   function addAttachment(kind, file, objectId, downloadUrl) {
     const marker = `!*${kind}[${objectId}|${downloadUrl}]*!`;
-    const row = document.createElement('div');
-    row.className = 'media-preview';
-    const info = document.createElement('div');
-    info.className = 'media-preview-info';
-    const name = document.createElement('span');
-    name.className = 'media-preview-name';
-    name.textContent = file.name;
-    info.appendChild(name);
-    const rm = document.createElement('button');
-    rm.type = 'button';
-    rm.className = 'media-preview-remove';
-    rm.textContent = '×';
-    rm.title = 'Remove';
-    rm.addEventListener('click', () => {
-      const i = attached.findIndex((a) => a.marker === marker);
-      if (i >= 0) attached.splice(i, 1);
-      row.remove();
-      updateMediaFlag();
+    const node = document.createElement('div');
+    node.className = 'composer-media';
+    node.contentEditable = 'false';
+    node.dataset.marker = marker;
+    node.dataset.kind = kind;
+    node.title = file.name;
+    node.innerHTML = _renderMediaEmbed(kind, `${objectId}|${downloadUrl}`) || '';
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'composer-media-remove';
+    remove.textContent = '×';
+    remove.title = `Remove ${file.name}`;
+    remove.setAttribute('aria-label', `Remove ${file.name}`);
+    remove.contentEditable = 'false';
+    remove.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      node.remove();
+      syncEditor();
+      editor.focus();
     });
-    info.appendChild(rm);
-    row.appendChild(info);
-    let mediaEl;
-    if (kind === 'image') {
-      mediaEl = document.createElement('img');
-      mediaEl.src = downloadUrl;
-      mediaEl.alt = file.name;
-    } else if (kind === 'video') {
-      mediaEl = document.createElement('video');
-      mediaEl.controls = true;
-      mediaEl.src = downloadUrl;
-    } else {
-      mediaEl = document.createElement('audio');
-      mediaEl.controls = true;
-      mediaEl.src = downloadUrl;
-    }
-    mediaEl.className = 'media-preview-media';
-    row.appendChild(mediaEl);
-    previewBox.appendChild(row);
-    attached.push({ kind, marker });
-    updateMediaFlag();
-  }
+    node.appendChild(remove);
 
-  function syncAttachButtons() {
-    const full = attached.length + pending >= MAX_MEDIA;
-    document.querySelectorAll('.composer-attach').forEach((btn) => { btn.disabled = full; });
-  }
-
-  function updateMediaFlag(final = textEl.value) {
-    const hasMarker = /!\*(image|video|audio|youtube|repost)\[/i.test(final);
-    if (mediaFlag) mediaFlag.value = attached.length || hasMarker ? 'true' : 'false';
-    syncAttachButtons();
+    insertAtCaret(node);
+    const br = document.createElement('br');
+    node.after(br);
+    placeCaretAfter(br);
+    syncEditor();
   }
 
   function finalText() {
-    let text = _youtubeMarker(textEl.value.trim());
-    // Capabilities are internal plumbing: keep them out of the visible message
-    // box and add them only to the submitted text, one marker per line. The
-    // post renderer turns each into an inline media block.
-    for (const a of attached) {
-      if (!text.includes(a.marker)) text = text ? `${text}\n${a.marker}` : a.marker;
-    }
-    return text;
+    syncEditor();
+    return _youtubeMarker(textEl.value.trim());
   }
 
   const form = document.getElementById('publish-form');
@@ -220,6 +297,8 @@ function setupComposer() {
       updateMediaFlag(final);
     });
   }
+
+  syncEditor();
 }
 
 // -------------------------------------------------------------------------

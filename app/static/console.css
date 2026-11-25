@@ -1230,8 +1230,74 @@ h2 {
     margin-top: 4px
 }
 
+.composer-label {
+    color: #cbd6cd;
+    font-weight: 600;
+    font-size: 12px;
+    margin-bottom: 7px
+}
+
 .composer-box {
     position: relative
+}
+
+.composer-editor {
+    width: 100%;
+    min-height: 140px;
+    max-height: 460px;
+    overflow-y: auto;
+    background: #0a100c;
+    border: 1px solid #2a392e;
+    border-radius: 11px;
+    color: var(--text);
+    padding: 12px 13px;
+    outline: none;
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.5
+}
+
+.composer-editor:focus {
+    border-color: var(--green-d);
+    box-shadow: 0 0 0 3px #a4f23a14
+}
+
+.composer-editor.is-empty:before {
+    content: attr(data-placeholder);
+    color: #6d7f70;
+    pointer-events: none
+}
+
+.composer-media {
+    position: relative;
+    margin: 8px 0
+}
+
+.composer-media .post-embed {
+    margin: 0
+}
+
+.composer-media-remove {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid #ffffff33;
+    border-radius: 999px;
+    background: #0a100ccc;
+    color: #fff;
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer
+}
+
+.composer-media-remove:hover {
+    border-color: #fff;
+    color: #fff
 }
 
 .composer-actions {
