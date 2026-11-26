@@ -5,7 +5,7 @@
     <div>
         <div class="eyebrow">SERVER POSTS</div>
         <h1>Updates Feed</h1>
-        <p class="muted">Posts from this server. Newest posts at the bottom.</p>
+        <p class="muted">Posts from this server. Newest posts first.</p>
     </div>
 </div>
 
@@ -22,6 +22,10 @@
                         <button type="button" class="author-id-copy" data-copy="{{ post.user_id | e }}">Copy ID</button>
                     </div>
                 </div>
+                <form action="/console/updates/{{ post.update_id }}/remove" method="post" class="post-delete-form">
+                    <input type="hidden" name="csrf" value="{{ csrf }}">
+                    <button class="button button-danger post-delete" type="submit" data-confirm="Delete this post? This cannot be undone.">Delete</button>
+                </form>
             </div>
             <div class="post-body">
                 <div class="post-content">{{ post.text }}</div>

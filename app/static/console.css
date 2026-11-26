@@ -1496,6 +1496,16 @@ h2 {
     color: var(--muted)
 }
 
+.post-delete-form {
+    margin-left: auto;
+    flex: 0 0 auto
+}
+
+.post-delete {
+    padding: 6px 10px;
+    font-size: 11px
+}
+
 .post-body {
     display: flex;
     flex-direction: column;

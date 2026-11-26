@@ -7,6 +7,6 @@
   <blockquote>{{ item.post.text }}</blockquote>
   <div class="report-meta"><span>By <strong>{{ item.post.nickname or 'Unknown' }}</strong></span><span>Reported by <code>{{ item.reported_by }}</code></span>{% if item.post.media %}<span class="media-tag">MEDIA ATTACHED</span>{% endif %}</div>
   {% if item.report %}<div class="report-reason"><span>REPORT NOTE</span><p>{{ item.report }}</p></div>{% endif %}
-  <div class="report-actions"><span class="muted">Author ID: <code>{{ item.post.user_id }}</code></span><form action="/console/reports/{{ item.update_id }}/remove" method="post" onsubmit="return confirm('Remove this post and its reports?')"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button button-danger" type="submit">Remove post</button></form></div>
+  <div class="report-actions"><span class="muted">Author ID: <code>{{ item.post.user_id }}</code></span><form action="/console/reports/{{ item.update_id }}/remove" method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button button-danger" type="submit" data-confirm="Remove this post and its reports?">Remove post</button></form></div>
 </article>{% endfor %}</div>{% else %}<div class="empty-panel"><div class="empty-symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div><h2>All clear</h2><p>No reported posts need review right now.</p></div>{% endif %}
 {% endblock %}

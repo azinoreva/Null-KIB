@@ -616,3 +616,23 @@ async def updates_page(request: Request, db: AsyncSession = Depends(get_db)):
         "updates.html",
         {"admin": admin, "updates": updates, "active": "updates"},
     )
+
+
+@router.post("/console/updates/{update_id}/remove")
+async def remove_post(
+    update_id: str,
+    request: Request,
+    csrf: str = Form(...),
+    db: AsyncSession = Depends(get_db),
+):
+    _check_csrf(request, csrf)
+    admin, _ = await _admin_context(request)
+    if admin is None:
+        return _redirect("/console/login", request)
+    await delete_update(
+        payload=DeleteUpdate(update_id=update_id),
+        caller=admin,
+        redis=request.app.state.redis,
+        db=db,
+    )
+    return _redirect("/console/updates", request)
