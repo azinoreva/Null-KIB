@@ -607,6 +607,7 @@ async def updates_page(request: Request, db: AsyncSession = Depends(get_db)):
             "user_id": row.user_id,
             "text": row.text,
             "media": row.media,
+            "views": row.views,
             "categories": [],
         }
         for row in rows
