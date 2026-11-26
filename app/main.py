@@ -21,6 +21,7 @@ from app.routers import api_router
 from app.database.db import check_db, get_db, close_db, init_db
 from app.utility.bans import load_bans_into_redis
 from app.database.sweeper import stop_sweeper, start_sweeper, prune_orphan_comments
+from app.database.mark_read_batch import start_mark_read_writer, stop_mark_read_writer
 from app.routes.media import start_media_worker, stop_media_worker
 from app.utility.update_feed_cache import update_feed_cache
 from app.utility.presence_cache import presence_cache
@@ -307,10 +308,12 @@ async def lifespan(app: FastAPI):
         logger.info("Startup: pruned %s orphaned LMDB comment lists", orphans)
     await start_sweeper()
     await start_media_worker()
+    await start_mark_read_writer()
 
     yield
 
-    # shutdown, before close_redis
+    # shutdown, before close_redis: the writer drains while Redis and the DB are still up
+    await stop_mark_read_writer()
     await stop_media_worker()
     await stop_sweeper()
     update_feed_cache.close()
